@@ -1,21 +1,16 @@
 # coding: utf-8
 import attr
 import datetime
+from ipaddress import IPv4Address
 import pytz
-import logging
+from threading import Lock
 
 from flaskbb.extensions import db
-from sqlalchemy import Column, DateTime, Integer, String, Text, Index
-from sqlalchemy.dialects.mysql import TINYINT, INTEGER, SMALLINT, VARCHAR
-from sqlalchemy import MetaData
-from sqlalchemy import literal
+from sqlalchemy import Column, DateTime, Integer, MetaData, String, Text, false, literal
+from sqlalchemy.dialects.mysql import INTEGER, MEDIUMTEXT, SMALLINT, TINYINT, VARCHAR
 from sqlalchemy.orm import column_property
 from sqlalchemy.ext.declarative import declared_attr
 
-
-from hub.utils import get_servers_config
-
-logger = logging.getLogger(__name__)
 
 # =================================================
 # DTOs (НЕ МЕНЯЕМ)
@@ -120,6 +115,10 @@ class Connection:
     ip = Column(VARCHAR(50), nullable=False)
     computerid = Column(VARCHAR(50), nullable=False)
 
+    @classmethod
+    def filter_ip(cls, value):
+        return cls.ip.like(value)
+
     def get_record(self):
         return ConnectionRecord(
             datetime=self.datetime.astimezone(pytz.UTC),
@@ -159,35 +158,7 @@ class ErroJobWhitelist:
 
 
 # =================================================
-# Dynamic metadata per bind
-# =================================================
-
-metadata_by_bind = {}
-
-
-def get_metadata_for(bind_key: str):
-    if bind_key not in metadata_by_bind:
-        metadata_by_bind[bind_key] = MetaData()
-    return metadata_by_bind[bind_key]
-
-
-def create_game_model(base_cls, tablename: str, bind_key: str, extra_fields=None):
-    name = f"{base_cls.__name__}_{bind_key}"
-    class_attrs = {
-        "__tablename__": tablename,
-        "__bind_key__": bind_key,
-        "metadata": get_metadata_for(bind_key),
-    }
-    if extra_fields:
-        class_attrs.update(extra_fields)
-    return type(name, (db.Model, base_cls), class_attrs)
-
-
-# =================================================
-# tg_base adapters (НЕ РАЗДУВАЕМ DTO; не трогаем ErroBan/Connection/ErroAdmin)
-#   Идея: те же "ключи" в game_models ("ErroBan"/"Connection"/"ErroAdmin"),
-#   но при tg_base подсовываем классы с TG-таблицами и минимальными методами,
-#   возвращающими те же DTO.
+# TG adapters for the shared hub records
 # =================================================
 
 def _utc(dt: datetime.datetime | None) -> datetime.datetime | None:
@@ -247,18 +218,14 @@ class _TgBan:
     unbanned_computerid = Column(VARCHAR(32))
     unbanned_round_id = Column(Integer)
 
+    server_ban_role = None
+    temporary_ban_types = ("ban", "job_ban")
+
     def get_ban_record(self):
         bt = _utc(self.bantime)
         et = _utc(self.expiration_time)
-
-        # В TG нет bantype. Для совместимости:
-        # - если role задан → считаем "job_ban" (или "job_permaban" при et=None)
-        # - иначе → "ban" (или "permaban" при et=None)
-        if et is None:
-            bantype = "job_permaban" if self.role else "permaban"
-        else:
-            bantype = "job_ban" if self.role else "ban"
-
+        role = None if self.role == self.server_ban_role else self.role
+        server_ban, job_ban = ("permaban", "job_permaban") if et is None else self.temporary_ban_types
         expired = (et is not None and et < datetime.datetime.now(datetime.timezone.utc))
 
         # В TG нет флага unbanned; эквивалент — наличие unbanned_datetime
@@ -269,9 +236,9 @@ class _TgBan:
             bantime=bt and bt.astimezone(pytz.UTC),
             expiration_time=et and et.astimezone(pytz.UTC),
             a_ckey=self.a_ckey,
-            bantype=bantype,
+            bantype=job_ban if role else server_ban,
             expired=expired,
-            role=self.role,
+            role=role,
             unbanned=unbanned,
             unbanned_ckey=self.unbanned_ckey,
             unbanned_datetime=_utc(self.unbanned_datetime) and _utc(self.unbanned_datetime).astimezone(pytz.UTC),
@@ -279,7 +246,7 @@ class _TgBan:
         )
 
 
-class _TgConnectionLog:
+class _TgConnectionLog(Connection):
     # TG: connection_log (см. describe connection_log)
     id = Column(Integer, primary_key=True, nullable=False)
     datetime = Column(DateTime)
@@ -290,77 +257,120 @@ class _TgConnectionLog:
     ip = Column(Integer, nullable=False)
     computerid = Column(VARCHAR(45))
 
+    def _format_ip(self):
+        return str(self.ip) if self.ip is not None else None
+
     def get_record(self):
         dt = _utc(self.datetime)
-        # ip в TG int; DTO ip у вас строка/any — возвращаем строкой, чтобы не ломать UI/шаблоны
-        ip_str = str(self.ip) if self.ip is not None else None
         return ConnectionRecord(
             datetime=dt and dt.astimezone(pytz.UTC),
             ckey=self.ckey,
-            ip=ip_str,
+            ip=self._format_ip(),
             computerid=self.computerid,
         )
 
 
-# =================================================
-# Model registry
-# =================================================
+class _RatwoodBan(_TgBan):
+    id = Column(INTEGER(unsigned=True), primary_key=True)
+    server_ip = Column(INTEGER(unsigned=True), nullable=False)
+    server_port = Column(SMALLINT(unsigned=True), nullable=False)
+    round_id = Column(INTEGER(unsigned=True), nullable=False)
+    applies_to_admins = Column(TINYINT(1, unsigned=True), nullable=False, default=0)
+    ip = Column(INTEGER(unsigned=True))
+    a_ip = Column(INTEGER(unsigned=True), nullable=False)
+    edits = Column(Text().with_variant(MEDIUMTEXT(), "mysql"))
+    unbanned_ip = Column(INTEGER(unsigned=True))
+    unbanned_round_id = Column(INTEGER(unsigned=True))
 
-game_models = {}
-
-
-def load_dynamic_game_models():
-    models = {}
-    servers = get_servers_config()
-
-    for server in servers:
-        if server.id in game_models.keys():
-            continue
-
-        sid = server.id
-
-        # По умолчанию (не TG)
-        ban_tablename = "erro_ban"
-        conn_tablename = "connection"
-        admin_tablename = "erro_admin"
-
-        ban_base = ErroBan
-        conn_base = Connection
-        admin_base = ErroAdmin
-
-        ban_args = {}
-
-        # TG base (tgstation / tg_base)
-        if getattr(server, "tg_base", False):
-            ban_tablename = "ban"
-            conn_tablename = "connection_log"
-            admin_tablename = "admin"
-
-            ban_base = _TgBan
-            conn_base = _TgConnectionLog
-            admin_base = _TgAdmin
-
-            # Индексы (опционально). Включайте только если реально нужны и совпадают поля.
-            # ban_args["__table_args__"] = (
-            #     Index('idx_ban_isbanned_details', 'ckey', 'ip', 'computerid', 'role', 'unbanned_datetime', 'expiration_time'),
-            #     Index('idx_ban_count', 'bantime', 'a_ckey', 'applies_to_admins', 'unbanned_datetime', 'expiration_time'),
-            #     Index('idx_ban_isbanned', 'ckey', 'role', 'unbanned_datetime', 'expiration_time'),
-            # )
-
-        models[sid] = {
-            # Ключи НЕ меняем: потребители ожидают game_models[sid]["ErroBan"] и т.п.
-            "ErroBan": create_game_model(ban_base, ban_tablename, sid, ban_args),
-            "Connection": create_game_model(conn_base, conn_tablename, sid),
-            "ErroAdmin": create_game_model(admin_base, admin_tablename, sid),
-            "ErroWhitelist": create_game_model(ErroWhitelist, "erro_whitelist", sid),
-            "ErroJobWhitelist": create_game_model(ErroJobWhitelist, "erro_job_whitelist", sid),
-        }
-
-    logger.info(f"Loaded dynamic game models for: {list(models.keys())}")
-    return models
+    server_ban_role = "Server"
+    temporary_ban_types = ("tempban", "job_tempban")
 
 
-def init_game_models():
-    global game_models
-    game_models.update(load_dynamic_game_models())
+class _RatwoodConnectionLog(_TgConnectionLog):
+    server_ip = Column(INTEGER(unsigned=True), nullable=False)
+    server_port = Column(SMALLINT(unsigned=True), nullable=False)
+    round_id = Column(INTEGER(unsigned=True), nullable=False)
+    ckey = Column(VARCHAR(45))
+    ip = Column(INTEGER(unsigned=True), nullable=False)
+
+    @classmethod
+    def filter_ip(cls, value):
+        value = str(value).strip()
+        try:
+            address = IPv4Address(int(value) if value.isdecimal() else value)
+        except ValueError:
+            return false()
+        return cls.ip == int(address)
+
+    def _format_ip(self):
+        return str(IPv4Address(self.ip)) if self.ip is not None else None
+
+
+class _RatwoodAdminRank:
+    rank = Column(VARCHAR(32), primary_key=True)
+    flags = Column(SMALLINT(unsigned=True), nullable=False)
+    exclude_flags = Column(SMALLINT(unsigned=True), nullable=False)
+    can_edit_flags = Column(SMALLINT(unsigned=True), nullable=False)
+
+
+_SCHEMA_MODELS = {
+    "erro": (
+        ("ErroBan", ErroBan, "erro_ban"),
+        ("Connection", Connection, "connection"),
+        ("ErroAdmin", ErroAdmin, "erro_admin"),
+    ),
+    "tg": (
+        ("ErroBan", _TgBan, "ban"),
+        ("Connection", _TgConnectionLog, "connection_log"),
+        ("ErroAdmin", _TgAdmin, "admin"),
+    ),
+    "ratwood": (
+        ("ErroBan", _RatwoodBan, "ban"),
+        ("Connection", _RatwoodConnectionLog, "connection_log"),
+        ("ErroAdmin", _TgAdmin, "admin"),
+        ("AdminRank", _RatwoodAdminRank, "admin_ranks"),
+    ),
+}
+_WHITELIST_MODELS = (
+    ("ErroWhitelist", ErroWhitelist, "erro_whitelist"),
+    ("ErroJobWhitelist", ErroJobWhitelist, "erro_job_whitelist"),
+)
+_game_models = {}
+_game_models_lock = Lock()
+
+
+def get_game_models(server):
+    # Each request uses the saved schema, even if a different worker changed it.
+    bind_key, schema = server.id, server.database_schema
+    cache_key = (bind_key, schema)
+    with _game_models_lock:
+        if cache_key not in _game_models:
+            metadata = MetaData()
+            _game_models[cache_key] = {
+                key: type(f"{base.__name__}_{bind_key}_{schema}", (db.Model, base), {
+                    "__tablename__": table,
+                    "__bind_key__": bind_key,
+                    "metadata": metadata,
+                })
+                for key, base, table in _SCHEMA_MODELS[schema] + _WHITELIST_MODELS
+            }
+        return _game_models[cache_key]
+
+
+def get_admins_by_rank(server):
+    models = get_game_models(server)
+    admin = models["ErroAdmin"]
+    rank = models.get("AdminRank")
+    if rank is None:
+        rows = admin.query.with_entities(admin.rank, admin.ckey, admin.flags, literal(0))
+    else:
+        rows = admin.query.with_entities(admin.rank, admin.ckey, rank.flags, rank.exclude_flags).outerjoin(
+            rank, admin.rank == rank.rank,
+        )
+    rank_to_admins = {}
+    for rank_name, ckey, flags, exclude_flags in rows.order_by(admin.rank, admin.ckey):
+        admins = rank_to_admins.setdefault(rank_name, [])
+        if (flags or 0) & ~(exclude_flags or 0):
+            admins.append(ckey)
+    return rank_to_admins
 

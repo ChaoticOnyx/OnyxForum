@@ -11,7 +11,6 @@ import json
 
 from .forms import ServerForm
 from ...servers_config import ServerDescriptor, ServerAdditionalLink
-from ...gameserver_models import init_game_models
 
 
 class ServerListView(MethodView):
@@ -47,8 +46,8 @@ class ServerManagementView(MethodView):
     ]
 
     def get(self, server_id=None):
-        form = ServerForm()
-        server = ServerDescriptor.query.get(server_id) if server_id else None
+        server = ServerDescriptor.query.get_or_404(server_id) if server_id else None
+        form = ServerForm(database_schema=server.database_schema if server else "erro")
         return render_template(
             "features/servers_managment/edit.html",
             server=server,
@@ -56,13 +55,18 @@ class ServerManagementView(MethodView):
         )
 
     def post(self, server_id=None):
-        form_data = request.form.to_dict()
+        server = ServerDescriptor.query.get_or_404(server_id) if server_id else ServerDescriptor()
+        form = ServerForm()
+        if not form.validate_on_submit():
+            return render_template(
+                "features/servers_managment/edit.html", server=server if server_id else None, form=form,
+            ), 400
 
-        server = ServerDescriptor.query.get(server_id) if server_id else ServerDescriptor()
+        form_data = request.form.to_dict()
 
         server.hub_visible = 'hub_visible' in form_data
         server.ss14 = 'ss14' in form_data
-        server.tg_base = 'tg_base' in form_data
+        server.database_schema = form.database_schema.data
 
         server.id = form_data.get("id") if not server_id else server.id
         server.name = form_data.get("name")
@@ -98,5 +102,4 @@ class ServerManagementView(MethodView):
         db.session.commit()
 
         flash("Сервер сохранён", "success")
-        init_game_models()
         return redirect(url_for("servers_managment.manage_server", server_id=server.id))

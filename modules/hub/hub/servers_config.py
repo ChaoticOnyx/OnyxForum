@@ -5,6 +5,9 @@ from sqlalchemy import ForeignKey
 from flaskbb.extensions import cache, db
 
 
+DATABASE_SCHEMAS = (("erro", "Erro"), ("tg", "TG"), ("ratwood", "Ratwood"))
+
+
 class ServerDescriptor(db.Model):
     __tablename__ = "servers"
 
@@ -27,7 +30,7 @@ class ServerDescriptor(db.Model):
     whitelist_role = db.Column(db.String(255), nullable=False)
     hub_visible = db.Column(db.Boolean, nullable=False, default=True)
     ss14 = db.Column(db.Boolean, nullable=False, default=False)
-    tg_base = db.Column(db.Boolean, nullable=False, default=False)
+    database_schema = db.Column(db.String(16), nullable=False, default="erro", server_default="erro")
 
     discord_full_access_titles = db.Column(db.JSON, default=list)
     discord_base_access_titles = db.Column(db.JSON, default=list)

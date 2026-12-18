@@ -26,7 +26,7 @@
         {% for connection in connections %}
             <tr>
                 <td>
-                    {{ connection.datetime|format_datetime() }}
+                    {{ connection.datetime|format_datetime() if connection.datetime is not none else '—' }}
                 </td>
                 <td>
                     {{ connection.ckey }}

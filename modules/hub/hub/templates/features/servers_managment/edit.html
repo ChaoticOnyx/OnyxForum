@@ -21,8 +21,11 @@
       </div>
 
       <div class="form-group">
-          <label for="tg_base">TG DB</label>
-          <input type="checkbox" class="form-control" name="tg_base" id="tg_base" {% if server.tg_base %}checked{% endif %}>
+          {{ form.database_schema.label }}
+          {{ form.database_schema(class_="form-control", required=true) }}
+          {% for error in form.database_schema.errors %}
+            <p class="help-block text-danger">{{ error }}</p>
+          {% endfor %}
       </div>
 
       <div class="form-group">

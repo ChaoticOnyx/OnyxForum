@@ -26,7 +26,7 @@ from hub.forms import ConfigEditForm, BanSearchForm, ConnectionSearchForm
 from hub.permissions import CanAccessServerHub, CanAccessServerHubAdditional, CanAccessServerHubManagement
 from hub.models import DiscordUser, DiscordUserRole, DiscordRole, HubLog
 from hub.utils import hub_current_server, get_servers_config
-from hub.gameserver_models import game_models, ErroBan
+from hub.gameserver_models import ErroBan, get_admins_by_rank, get_game_models
 from hub.features.servers_managment.tasks import update_server_async
 from hub.services.control_logs import (
     append_update_log,
@@ -266,15 +266,14 @@ class Hub(MethodView):
                     icon="fa fa-user-secret",
                     urlforkwargs={"server": hub_current_server.id},
                 ))
-        if "ErroAdmin" in game_models[hub_current_server.id].keys() :
-            actions.append(
-                    NavigationLink(
-                        endpoint="hub.admins",
-                        name=_("Админы"),
-                        icon="fa fa-group",
-                        urlforkwargs={"server": hub_current_server.id},
-                    )
-                )
+        actions.append(
+            NavigationLink(
+                endpoint="hub.admins",
+                name=_("Админы"),
+                icon="fa fa-group",
+                urlforkwargs={"server": hub_current_server.id},
+            )
+        )
         return actions
 
     def get_args(self):
@@ -739,7 +738,7 @@ class BansView(Hub):
         page = request.args.get('page', 1, type=int)
         search = request.args.get('search')
 
-        server_ban = game_models[hub_current_server.id]["ErroBan"]
+        server_ban = get_game_models(hub_current_server)["ErroBan"]
         query = server_ban.query \
             .order_by(server_ban.id.desc())
 
@@ -807,7 +806,7 @@ class ConnectionsView(Hub):
         page = request.args.get('page', 1, type=int)
         search = request.args.get('search')
 
-        connection_model = game_models[hub_current_server.id]["Connection"]
+        connection_model = get_game_models(hub_current_server)["Connection"]
         query = connection_model.query.order_by(connection_model.id.desc())
 
         form = ConnectionSearchForm()
@@ -826,7 +825,7 @@ class ConnectionsView(Hub):
                 query = query.filter(connection_model.computerid == search["text"])
                 form.searchType.data = "Computer ID"
             elif search["type"] == "ip":
-                query = query.filter(connection_model.ip.like(search["text"]))
+                query = query.filter(connection_model.filter_ip(search["text"]))
                 form.searchType.data = "IP"
             else:
                 abort(404)
@@ -858,23 +857,10 @@ class ConnectionsView(Hub):
 
         return redirect(url_for("hub.connections", server=hub_current_server.id, search=search))
 
-def get_admins_by_rank():
-    server_admins = game_models[hub_current_server.id]["ErroAdmin"]
-    rank_to_admins = {}
-    for admin in server_admins.query.order_by(server_admins.rank).all():
-
-        if admin.rank not in rank_to_admins:
-            rank_to_admins[admin.rank] = []
-
-        if admin.flags:
-            rank_to_admins[admin.rank].append(admin.ckey)
-
-    return rank_to_admins
-
 class AdminsView(Hub):
 
     def get(self):
-        admins = get_admins_by_rank()
+        admins = get_admins_by_rank(hub_current_server)
         if request.endpoint == "hub.admins_json":
             return admins
 

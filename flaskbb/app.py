@@ -60,7 +60,6 @@ from flaskbb.utils.settings import flaskbb_config
 from flaskbb.utils.translations import FlaskBBDomain
 
 from hub.utils import get_servers_config
-from hub.gameserver_models import init_game_models
 
 from . import markup  # noqa
 from .auth import views as auth_views  # noqa
@@ -244,7 +243,6 @@ def configure_extensions(app):
     if not is_migration:
         # только при запуске сервера вызываем reindex
         whooshee.reindex()
-        init_game_models()
 
     # not needed for unittests - and it will speed up testing A LOT
     if True:#not app.testing:

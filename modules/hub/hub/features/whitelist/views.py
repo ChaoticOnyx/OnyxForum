@@ -11,7 +11,7 @@ import asyncio
 import datetime
 
 from ...servers_config import ServerDescriptor
-from ...gameserver_models import game_models
+from ...gameserver_models import get_game_models
 from .whitelist import WhitelistApplication, fetch_whitelist_applications, respond_to_application, remove_whitelist_emoji
 from .jobs import WHITEJOBS
 
@@ -97,8 +97,8 @@ class WhitelistRespondView(MethodView):
 
         # Если заявка принята — заносим в erro_whitelist соответствующего сервера
         if action == "accept":
-            server_id = app.server_id
-            erro_whitelist_model = game_models[server_id]["ErroWhitelist"]
+            server = ServerDescriptor.query.get_or_404(app.server_id)
+            erro_whitelist_model = get_game_models(server)["ErroWhitelist"]
 
             exists = erro_whitelist_model.query.filter_by(ckey=app.ckey).first()
 
@@ -141,8 +141,8 @@ class WhitelistRemoveView(MethodView):
             remove_whitelist_emoji(app, guild_id)
 
         # также удалим из erro_whitelist
-        server_id = app.server_id
-        erro_whitelist_model = game_models[server_id]["ErroWhitelist"]
+        server = ServerDescriptor.query.get_or_404(app.server_id)
+        erro_whitelist_model = get_game_models(server)["ErroWhitelist"]
 
         erro_whitelist_model.query.filter_by(ckey=app.ckey).delete()
         db.session.delete(app)
@@ -160,7 +160,6 @@ from flaskbb.extensions import allows, db
 import datetime
 
 from ...servers_config import ServerDescriptor
-from ...gameserver_models import game_models
 from .whitelist import WhitelistApplication, respond_to_application
 from .jobs import WHITEJOBS
 
@@ -276,7 +275,8 @@ class JobWhitelistRespondView(MethodView):
                 }), 400
 
             # Сохранение в ErroJobWhitelist по одной записи на каждую профу (каноническое имя)
-            erro_job_whitelist_model = game_models[server_id]["ErroJobWhitelist"]
+            server = ServerDescriptor.query.get_or_404(server_id)
+            erro_job_whitelist_model = get_game_models(server)["ErroJobWhitelist"]
             created = 0
             for job in jobs:
                 # строго канонизированный формат
@@ -338,9 +338,7 @@ class JobWhitelistDeleteView(MethodView):
             return jsonify({"ok": False, "error": "Server not found"}), 404
 
         # Модель ErroJobWhitelist для данного сервера
-        erro_job_whitelist_model = game_models.get(str(server_id), {}).get("ErroJobWhitelist")
-        if erro_job_whitelist_model is None:
-            return jsonify({"ok": False, "error": "ErroJobWhitelist model not available for this server"}), 500
+        erro_job_whitelist_model = get_game_models(server)["ErroJobWhitelist"]
 
         # Получаем заявку
         app = WhitelistApplication.query.get(application_id)
