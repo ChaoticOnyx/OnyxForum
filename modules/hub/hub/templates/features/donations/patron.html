@@ -15,10 +15,15 @@
 <div class="patron_tier_control">
     {% if tier %}
         <div class="next_charge">
-            {% if until_date %}
-                {{ tier.price_opyxes }} {% trans %}🔆 снимутся {% endtrans %} {{ until_date|format_date }}
+            {% if auto_renew %}
+                {% if until_date %}
+                    {{ tier.price_opyxes }} {% trans %}🔆 снимутся {% endtrans %} {{ until_date|format_date }}
+                {% else %}
+                    {{ tier.price_opyxes }} {% trans %}🔆 снимутся за следующий период поддержки {% endtrans %}
+                {% endif %}
             {% else %}
-                {{ tier.price_opyxes }} {% trans %}🔆 снимутся за следующий период поддержки {% endtrans %}
+                <p>{% trans %}Автопродление отключено{% endtrans %}</p>
+                <p>{% trans %}Подписка, роль и бонусы действуют до{% endtrans %} {{ until_date|format_date }}. {% trans %}Новых списаний не будет.{% endtrans %}</p>
             {% endif %}
         </div>
     {% endif %}
@@ -35,10 +40,10 @@
     </form>
 
     {% if tier %}
-        <form class="inline-form" method="post" action="{{ url_for('donations.revoke_tier') }}">
+        <form class="inline-form" method="post" action="{{ url_for('donations.revoke_tier' if auto_renew else 'donations.resume_tier') }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
             <button class="btn btn-cancel">
-                {% trans %}Отменить подписку{% endtrans %}
+                {% if auto_renew %}{% trans %}Отключить автопродление{% endtrans %}{% else %}{% trans %}Включить автопродление{% endtrans %}{% endif %}
             </button>
         </form>
     {% endif %}

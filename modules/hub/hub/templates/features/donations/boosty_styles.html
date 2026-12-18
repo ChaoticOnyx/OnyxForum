@@ -1,0 +1,64 @@
+<style>
+.boosty-ui { line-height:1.5; }
+.boosty-ui .boosty-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:16px; margin-bottom:24px; }
+.boosty-ui .boosty-card, .boosty-ui .boosty-box { background:#21242c; border:1px solid #343946; border-radius:6px; padding:20px; min-width:0; }
+.boosty-ui .boosty-card small { color:#9da5b4; display:block; text-transform:uppercase; }
+.boosty-ui .boosty-card strong { display:block; font-size:22px; margin-top:8px; overflow-wrap:anywhere; }
+.boosty-ui .boosty-health-Healthy { color:#5cb85c; }
+.boosty-ui .boosty-health-Warning { color:#f0ad4e; }
+.boosty-ui .boosty-health-Error, .boosty-ui .boosty-error { color:#d9534f; }
+.boosty-ui .boosty-toolbar, .boosty-ui .boosty-toolbar .form-inline, .boosty-ui .boosty-actions { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; margin-bottom:20px; }
+.boosty-ui .boosty-toolbar .form-inline { margin-bottom:0; }
+.boosty-ui .boosty-toolbar .form-group { display:flex; flex-direction:column; gap:6px; margin:0; min-width:170px; flex:1; }
+.boosty-ui .boosty-toolbar label { margin:0; }
+.boosty-ui .boosty-toolbar .form-control { width:100%; min-width:170px; }
+.boosty-ui .boosty-form { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px 24px; margin:0; }
+.boosty-ui .boosty-form h3, .boosty-ui .boosty-form h4, .boosty-ui .boosty-wide { grid-column:1 / -1; }
+.boosty-ui .boosty-form .form-group { margin:0; min-width:0; }
+.boosty-ui .boosty-form label { display:block; margin-bottom:7px; text-align:left; }
+.boosty-ui .form-control { width:100%; max-width:none; min-height:40px; padding:9px 12px; font-size:14px; }
+.boosty-ui textarea.form-control { min-height:120px; resize:vertical; }
+.boosty-ui select[multiple] { min-height:200px; }
+.boosty-ui .boosty-checkbox { display:flex !important; gap:9px; align-items:center; min-height:40px; }
+.boosty-ui .boosty-checkbox span { min-width:0; overflow-wrap:anywhere; }
+.boosty-ui .boosty-event-list { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 20px; }
+.boosty-ui .boosty-event-list .boosty-checkbox { min-height:28px; margin:0; font-weight:normal; }
+.boosty-ui .boosty-checkbox input { margin:0; flex:none; }
+.boosty-ui .boosty-columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:24px; align-items:start; }
+.boosty-ui .boosty-stack { display:grid; gap:20px; }
+.boosty-ui .boosty-table-wrap { overflow-x:auto; }
+.boosty-ui table { min-width:700px; }
+.boosty-ui .table > thead > tr > th, .boosty-ui .table > tbody > tr > td { padding:12px; vertical-align:top; }
+.boosty-ui .boosty-muted { color:#9da5b4; }
+.boosty-ui .boosty-error { white-space:pre-wrap; overflow-wrap:anywhere; }
+.boosty-ui .boosty-section { border-top:1px solid #343946; padding-top:20px; margin-top:24px; }
+.boosty-ui .boosty-chart { width:100%; height:180px; background:#181a20; border:1px solid #343946; }
+.boosty-ui .boosty-raw { max-height:420px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; background:#15171b; padding:12px; }
+.boosty-ui .boosty-box > h4:first-child { margin-top:0; }
+.boosty-ui .boosty-actions { margin:0; align-items:center; }
+.boosty-ui .boosty-results { display:flex; flex-direction:column; gap:6px; margin-top:8px; }
+.boosty-ui .boosty-results button { text-align:left; white-space:normal; }
+.boosty-ui .boosty-linked { padding:16px; margin:10px 0; border:1px solid #343946; border-radius:6px; }
+.boosty-ui .boosty-link-code { font-family:monospace; }
+.boosty-ui details > summary { cursor:pointer; padding:10px 0; }
+.boosty-ui .boosty-health-tip { position:relative; cursor:help; }
+.boosty-ui .boosty-health-tip .boosty-tooltip { display:none; position:absolute; z-index:10; left:0; top:100%; width:300px; max-width:80vw; padding:12px; background:#111318; color:#fff; border:1px solid #51586a; border-radius:5px; font-size:14px; font-weight:normal; }
+.boosty-ui .boosty-health-tip:hover .boosty-tooltip, .boosty-ui .boosty-health-tip:focus .boosty-tooltip { display:block; }
+@media (max-width:900px) { .boosty-ui .boosty-columns { grid-template-columns:1fr; } }
+@media (max-width:600px) { .boosty-ui .boosty-form, .boosty-ui .boosty-event-list { grid-template-columns:1fr; } .boosty-ui .boosty-toolbar > *, .boosty-ui .boosty-toolbar .form-inline > * { width:100%; } .boosty-ui .boosty-card strong { font-size:18px; } }
+
+.boosty-ui .boosty-editor-list { border:1px solid #343946; border-radius:5px; }
+.boosty-ui .boosty-editor-row { border-bottom:1px solid #343946; }
+.boosty-ui .boosty-editor-row:last-child { border-bottom:0; }
+.boosty-ui .boosty-editor-row > summary { display:flex; align-items:center; flex-wrap:wrap; gap:14px; padding:16px; background:#21242c; }
+.boosty-ui .boosty-editor-row > summary::before { content:'▸'; color:#9da5b4; }
+.boosty-ui .boosty-editor-row[open] > summary::before { content:'▾'; }
+.boosty-ui .boosty-row-title { flex:1; min-width:120px; font-weight:bold; overflow-wrap:anywhere; }
+.boosty-ui .boosty-row-actions { display:flex; gap:8px; }
+.boosty-ui .boosty-editor-body { padding:18px; }
+.boosty-ui .boosty-rule-table { min-width:760px; margin-bottom:20px; }
+.boosty-ui .boosty-rule-table td { vertical-align:middle; }
+.boosty-ui .boosty-role-id { min-width:200px; }
+.boosty-ui .boosty-role-mode { min-width:240px; }
+.boosty-ui .boosty-page-footer { display:flex; flex-wrap:wrap; align-items:center; gap:16px; border-top:1px solid #343946; padding-top:20px; margin-top:24px; }
+</style>

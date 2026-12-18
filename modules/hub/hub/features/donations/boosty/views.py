@@ -1,4 +1,6 @@
+import asyncio
 import datetime
+import json
 from decimal import Decimal, InvalidOperation
 
 from flask import abort, current_app, flash, jsonify, redirect, request, url_for
@@ -7,7 +9,6 @@ from flask_login import current_user, login_required
 from flask_babelplus import gettext as _
 from babel.dates import get_timezone
 from sqlalchemy import or_
-from sqlalchemy.exc import IntegrityError
 
 from flaskbb.display.navigation import NavigationLink
 from flaskbb.extensions import allows, db_hub, discordClient
@@ -16,16 +17,19 @@ from flaskbb.user.models import User
 from flaskbb.utils.helpers import FlashAndRedirect, render_template, time_utcnow
 from flaskbb.utils.requirements import IsAdmin
 from hub.models import DiscordRole
+from ..models import DonationTier
+from ..catalogue_state import catalogue_ready
+from ..management import discord_payload, tier_payload, editor_revision, save_discord, save_tiers, delete_discord_rule
 
 from .analytics import dashboard
 from .constants import EVENT_OPERATION_TYPES, OPERATION_STATUSES, OPERATION_UNKNOWN
-from .discord_roles import queue_account_role_sync, queue_role_removal, retry_discord_action
+from .discord_roles import queue_account_role_sync, retry_discord_action
 from .forms import (
     BoostyLinkTokenForm,
     BoostyLinkTokenRequestForm,
     BoostySettingsForm,
     CorrectionForm,
-    DiscordRoleMappingForm,
+    PageSaveForm,
     IgnoreOperationForm,
     ManualLinkForm,
     WebhookEndpointForm,
@@ -35,7 +39,6 @@ from .models import (
     BoostyAccountLink,
     BoostyCorrection,
     BoostyDiscordAction,
-    BoostyDiscordRoleMapping,
     BoostyOperation,
     BoostyReconciliationIssue,
     BoostyWebhookDelivery,
@@ -83,6 +86,7 @@ def _admin_actions():
         NavigationLink(endpoint="hub.boosty_operations", name=_("История операций"), icon="fa fa-list"),
         NavigationLink(endpoint="hub.boosty_statistics", name=_("Статистика"), icon="fa fa-line-chart"),
         NavigationLink(endpoint="hub.boosty_links", name=_("Boosty ↔ Forum"), icon="fa fa-link"),
+        NavigationLink(endpoint="hub.boosty_tiers", name=_("Boosty Tier"), icon="fa fa-star"),
         NavigationLink(endpoint="hub.boosty_discord", name=_("Discord roles"), icon="fa fa-discord"),
         NavigationLink(endpoint="hub.boosty_webhooks", name=_("Notifications / Webhooks"), icon="fa fa-bell"),
         NavigationLink(endpoint="hub.boosty_issues", name=_("Reconciliation / Issues"), icon="fa fa-warning"),
@@ -251,9 +255,6 @@ class BoostySettingsView(BoostyAdminView):
         "automatic_linking_enabled": "boosty_automatic_linking_enabled",
         "link_token_ttl_minutes": "boosty_link_token_ttl_minutes",
         "discord_sync_enabled": "boosty_discord_sync_enabled",
-        "discord_guild_id": "boosty_discord_guild_id",
-        "donator_role_id": "boosty_donator_role_id",
-        "donator_role_mode": "boosty_donator_role_mode",
         "outgoing_webhooks_enabled": "boosty_outgoing_webhooks_enabled",
         "message_token": "boosty_message_token",
         "message_link_success": "boosty_message_link_success",
@@ -315,46 +316,7 @@ class BoostySettingsView(BoostyAdminView):
                 except Exception:
                     db_hub.session.rollback()
                     current_app.logger.exception("Failed to queue Boosty integration state webhook")
-            discord_keys = (
-                "boosty_discord_sync_enabled",
-                "boosty_discord_guild_id",
-                "boosty_donator_role_id",
-                "boosty_donator_role_mode",
-            )
-            if any(old_settings.get(key) != values.get(key) for key in discord_keys):
-                old_guild_id = str(old_settings.get("boosty_discord_guild_id") or "")
-                new_guild_id = str(values.get("boosty_discord_guild_id") or "")
-                old_donator_role_id = str(old_settings.get("boosty_donator_role_id") or "")
-                new_donator_role_id = str(values.get("boosty_donator_role_id") or "")
-                if values.get("boosty_discord_sync_enabled") and old_guild_id:
-                    roles_to_remove = set()
-                    if old_guild_id != new_guild_id:
-                        roles_to_remove.update(
-                            item[0] for item in
-                            BoostyDiscordRoleMapping.query.with_entities(BoostyDiscordRoleMapping.role_id)
-                            .filter_by(guild_id=old_guild_id)
-                            .all()
-                        )
-                    if old_donator_role_id and (
-                        old_guild_id != new_guild_id or old_donator_role_id != new_donator_role_id
-                    ):
-                        roles_to_remove.add(old_donator_role_id)
-                    if roles_to_remove:
-                        account_ids = [
-                            item[0] for item in
-                            BoostyAccount.query.with_entities(BoostyAccount.id)
-                            .join(BoostyAccountLink)
-                            .all()
-                        ]
-                        for account_id in account_ids:
-                            for role_id in roles_to_remove:
-                                try:
-                                    queue_role_removal(account_id, old_guild_id, role_id)
-                                except Exception:
-                                    current_app.logger.exception(
-                                        "Failed to queue old Boosty Discord role removal for account %s",
-                                        account_id,
-                                    )
+            if old_settings.get("boosty_discord_sync_enabled") != values.get("boosty_discord_sync_enabled"):
                 _queue_linked_account_role_sync()
             audit_admin_action(current_user, "Boosty settings updated")
             flash("Boosty settings saved", "success")
@@ -368,9 +330,15 @@ class BoostyLinksView(BoostyAdminView):
     def get(self):
         page = request.args.get("page", 1, type=int)
         pending_only = request.args.get("pending") == "1"
+        search = request.args.get("q", "").strip()
         query = BoostyAccount.query.outerjoin(BoostyAccountLink)
+        if search:
+            like = "%{}%".format(search)
+            query = query.filter(or_(BoostyAccount.name.like(like), BoostyAccount.email.like(like), BoostyAccount.external_id.like(like)))
         if pending_only:
             query = query.filter(BoostyAccountLink.id.is_(None))
+        elif request.args.get("pending") == "0":
+            query = query.filter(BoostyAccountLink.id.isnot(None))
         pagination = query.order_by(BoostyAccount.last_seen_at.desc()).paginate(page, 30, False)
         user_ids = {account.link.forum_user_id for account in pagination.items if account.link}
         users = {user.id: user for user in User.query.filter(User.id.in_(user_ids)).all()} if user_ids else {}
@@ -378,23 +346,191 @@ class BoostyLinksView(BoostyAdminView):
         pagination_args.pop("page", None)
         return render_template(
             "features/donations/hub/boosty/links.html",
-            **self.template_args(accounts=pagination.items, pagination=pagination, users=users, form=ManualLinkForm()),
+            **self.template_args(accounts=pagination.items, pagination=pagination, users=users, form=_manual_link_form()),
             pagination_url=url_for("hub.boosty_links", **pagination_args),
             pagination_with_args=bool(pagination_args),
         )
 
 
-class BoostyDiscordView(BoostyAdminView):
+def _mapping_choices():
+    if not catalogue_ready():
+        return []
+    return [(str(tier.id), tier.title) for tier in DonationTier.query.filter_by(deleted_at=None)
+        .order_by(DonationTier.position.asc(), DonationTier.id.asc()).all()]
+
+
+def _manual_link_form():
+    form = ManualLinkForm()
+    form.boosty_account_id.choices = [(account.id, "{} · {} · Boosty #{}".format(
+        account.name or "Без имени", account.email or "без email", account.external_id))
+        for account in BoostyAccount.query.order_by(BoostyAccount.name.asc()).all()]
+    return form
+
+
+def _save_plugin_value(key, value):
+    plugin = PluginRegistry.query.filter_by(name="hub").first_or_404()
+    if key not in plugin.values:
+        plugin.add_settings({key: PLUGIN_SETTINGS[key]})
+    plugin.update_settings({key: value})
+
+
+class BoostyTiersView(BoostyAdminView):
     def get(self):
-        mappings = BoostyDiscordRoleMapping.query.order_by(BoostyDiscordRoleMapping.tier_name.asc()).all()
+        ready = catalogue_ready()
+        payload = tier_payload() if ready else []
+        return render_template("features/donations/hub/boosty/tiers.html", **self.template_args(
+            payload=payload, revision=editor_revision(payload), form=PageSaveForm(), ready=ready))
+
+    def post(self):
+        if not catalogue_ready():
+            flash("Сначала выполните миграцию d32a19c74b60", "warning")
+            return redirect(url_for("hub.boosty_tiers"))
+        form = PageSaveForm()
+        if form.validate_on_submit():
+            try:
+                payload = json.loads(form.payload.data)
+                result = save_tiers(payload["rows"], payload["revision"])
+                audit_admin_action(current_user, "Donation tiers saved: {}".format(result))
+                flash("Все изменения уровней сохранены", "success")
+                return redirect(url_for("hub.boosty_tiers"))
+            except (ValueError, KeyError, TypeError) as exc:
+                db_hub.session.rollback()
+                flash(str(exc), "danger")
+            except Exception:
+                db_hub.session.rollback()
+                current_app.logger.exception("Failed to save donation tiers")
+                flash("Не удалось сохранить уровни. Изменения отменены.", "danger")
+        else:
+            flash(_validation_message(form), "danger")
+        try:
+            payload = json.loads(form.payload.data)
+            rows, revision = payload["rows"], payload["revision"]
+        except (ValueError, KeyError, TypeError):
+            rows = tier_payload()
+            revision = editor_revision(rows)
+        return render_template("features/donations/hub/boosty/tiers.html", **self.template_args(
+            payload=rows, revision=revision, form=form, ready=True))
+
+
+def _cached_discord_metadata(guild_id):
+    guild = next((guild for guild in getattr(discordClient, "guilds", []) if str(guild.id) == guild_id), None)
+    if guild:
+        return {"guild_id": guild_id, "name": guild.name,
+            "roles": {str(role.id): role.name for role in getattr(guild, "roles", [])}}
+    return {"guild_id": guild_id, "name": "Сервер " + guild_id, "roles": {}}
+
+
+def discord_guild_metadata(guild_id):
+    if not guild_id.isdigit() or len(guild_id) > 64:
+        abort(400)
+    data = _cached_discord_metadata(guild_id)
+    if data["roles"]:
+        return jsonify(data)
+    loop = getattr(discordClient, "loop", None)
+    if loop and loop.is_running():
+        async def fetch():
+            guild = await discordClient.fetch_guild(int(guild_id))
+            roles = await guild.fetch_roles()
+            return {"guild_id": guild_id, "name": guild.name, "roles": {str(role.id): role.name for role in roles}}
+        future = asyncio.run_coroutine_threadsafe(fetch(), loop)
+        try:
+            data = future.result(timeout=5)
+        except Exception:
+            future.cancel()
+            data["error"] = "Не удалось получить сервер. Проверьте ID и доступ бота."
+    else:
+        data["error"] = "Discord-бот сейчас недоступен."
+    return jsonify(data)
+
+
+class BoostyDiscordView(BoostyAdminView):
+    def _render(self, payload=None, revision=None, form=None):
+        ready = catalogue_ready()
+        if payload is None:
+            payload = discord_payload() if ready else []
+        metadata = {group["guild_id"]: _cached_discord_metadata(group["guild_id"]) for group in payload}
         errors = BoostyDiscordAction.query.filter_by(status="Failed").order_by(BoostyDiscordAction.created_at.desc()).limit(100).all()
-        roles = DiscordRole.query.order_by(DiscordRole.title.asc()).all()
-        tiers = (
-            BoostyAccount.query.with_entities(BoostyAccount.tier_id, BoostyAccount.tier_name)
-            .filter(BoostyAccount.tier_id.isnot(None)).distinct().all()
-        )
-        form = DiscordRoleMappingForm(data={"guild_id": get_settings().get("boosty_discord_guild_id"), "enabled": True})
-        return render_template("features/donations/hub/boosty/discord.html", **self.template_args(mappings=mappings, errors=errors, form=form, roles=roles, tiers=tiers))
+        return render_template("features/donations/hub/boosty/discord.html", **self.template_args(
+            payload=payload, revision=revision or editor_revision(payload), form=form or PageSaveForm(),
+            metadata=metadata, tiers=_mapping_choices(), errors=errors, ready=ready))
+
+    def get(self):
+        return self._render()
+
+    def post(self):
+        if not catalogue_ready():
+            flash("Сначала выполните миграцию d32a19c74b60", "warning")
+            return redirect(url_for("hub.boosty_discord"))
+        form = PageSaveForm()
+        if form.validate_on_submit():
+            try:
+                payload = json.loads(form.payload.data)
+                save_discord(payload["rows"], payload["revision"])
+                audit_admin_action(current_user, "Discord role rules saved for all guilds")
+                flash("Все правила Discord сохранены", "success")
+                return redirect(url_for("hub.boosty_discord"))
+            except (ValueError, KeyError, TypeError) as exc:
+                db_hub.session.rollback()
+                flash(str(exc), "danger")
+            except Exception:
+                db_hub.session.rollback()
+                current_app.logger.exception("Failed to save Discord rules")
+                flash("Не удалось сохранить правила. Изменения отменены.", "danger")
+        else:
+            flash(_validation_message(form), "danger")
+        try:
+            payload = json.loads(form.payload.data)
+            return self._render(payload["rows"], payload["revision"], form)
+        except (ValueError, KeyError, TypeError):
+            return self._render(form=form)
+
+
+def delete_discord_rule_now(kind, rule_id):
+    if kind not in ("donator", "mapping"):
+        abort(404)
+    if not catalogue_ready():
+        return jsonify({"error": "Сначала выполните миграцию d32a19c74b60"}), 409
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("revision"), str) or not payload["revision"]:
+        return jsonify({"error": "Missing editor revision"}), 400
+    try:
+        revision = delete_discord_rule(kind, rule_id, payload["revision"])
+        audit_admin_action(current_user, "Discord {} rule {} deleted".format(kind, rule_id))
+        return jsonify({"deleted": True, "revision": revision})
+    except ValueError as exc:
+        db_hub.session.rollback()
+        return jsonify({"error": str(exc)}), 409
+    except Exception:
+        db_hub.session.rollback()
+        current_app.logger.exception("Failed to delete Discord rule")
+        return jsonify({"error": "Не удалось удалить правило"}), 500
+
+
+def save_patron_tier(tier_type):
+    flash("Изменения уровней сохраняются общей кнопкой на странице Boosty Tier", "info")
+    return redirect(url_for("hub.boosty_tiers"))
+
+
+def save_donator_role():
+    flash("Изменения ролей сохраняются общей кнопкой на странице Discord roles", "info")
+    return redirect(url_for("hub.boosty_discord"))
+
+
+def delete_donator_role(guild_id):
+    flash("Удалите нужное правило иконкой в таблице Discord roles", "info")
+    return redirect(url_for("hub.boosty_discord"))
+
+
+def search_forum_users():
+    search = request.args.get("q", "").strip()
+    if len(search) < 2 and not search.isdigit():
+        return jsonify({"items": []})
+    like = "%{}%".format(search)
+    query = User.query.filter(or_(User.display_name.like(like), User.username.like(like), User.discord.like(like)))
+    if search.isdigit():
+        query = User.query.filter(or_(User.id == int(search), User.discord == search))
+    return jsonify({"items": [{"id": user.id, "name": user.display_name, "discord": user.discord}
+        for user in query.limit(20).all()]})
 
 
 class BoostyWebhooksView(BoostyAdminView):
@@ -504,6 +640,7 @@ class BoostyDashboardApiView(BoostyAdminView):
         data = dashboard(request.args.get("period", "month"))
         return jsonify({
             "health": data["health"],
+            "healthReasons": data["healthReasons"],
             "metrics": {key: str(value) if isinstance(value, Decimal) else value for key, value in data["current"].items()},
             "changePercent": str(data["changePercent"]) if data["changePercent"] is not None else None,
             "chart": data["chart"],
@@ -584,7 +721,7 @@ def correct_operation(operation_id):
 
 
 def link_account_manually():
-    form = ManualLinkForm()
+    form = _manual_link_form()
     if form.validate_on_submit():
         account = BoostyAccount.query.get_or_404(form.boosty_account_id.data)
         user = User.query.get_or_404(form.forum_user_id.data)
@@ -607,72 +744,11 @@ def unlink_account_admin(account_id):
 
 
 def save_role_mapping(mapping_id=None):
-    mapping = BoostyDiscordRoleMapping.query.get_or_404(mapping_id) if mapping_id else BoostyDiscordRoleMapping()
-    old_guild_id = mapping.guild_id if mapping_id else None
-    old_role_id = mapping.role_id if mapping_id else None
-    form = DiscordRoleMappingForm()
-    if form.validate_on_submit():
-        configured_guild_id = str(get_settings().get("boosty_discord_guild_id") or "")
-        if configured_guild_id and form.guild_id.data != configured_guild_id:
-            flash("Mapping guild must match the guild selected in Boosty settings", "danger")
-            return redirect(url_for("hub.boosty_discord"))
-        mapping.guild_id = form.guild_id.data
-        mapping.tier_id = form.tier_id.data
-        mapping.tier_name = form.tier_name.data
-        mapping.role_id = form.role_id.data
-        mapping.enabled = form.enabled.data
-        db_hub.session.add(mapping)
-        try:
-            db_hub.session.commit()
-        except IntegrityError:
-            db_hub.session.rollback()
-            flash("A mapping for this guild and Boosty tier already exists", "danger")
-            return redirect(url_for("hub.boosty_discord"))
-        if old_role_id and (old_guild_id != mapping.guild_id or old_role_id != mapping.role_id):
-            old_role_still_managed = BoostyDiscordRoleMapping.query.filter_by(
-                guild_id=old_guild_id,
-                role_id=old_role_id,
-            ).count() > 0
-            if get_settings().get("boosty_discord_sync_enabled") and not old_role_still_managed:
-                for account in BoostyAccount.query.join(BoostyAccountLink).all():
-                    try:
-                        queue_role_removal(account.id, old_guild_id, old_role_id)
-                    except Exception:
-                        current_app.logger.exception(
-                            "Failed to queue old Boosty Discord mapping role removal for account %s",
-                            account.id,
-                        )
-        _queue_linked_account_role_sync()
-        audit_admin_action(current_user, "Boosty Discord role mapping {} saved".format(mapping.id))
-        flash("Discord role mapping saved", "success")
-    else:
-        flash(_validation_message(form), "danger")
-    return redirect(url_for("hub.boosty_discord"))
+    return save_donator_role()
 
 
 def delete_role_mapping(mapping_id):
-    mapping = BoostyDiscordRoleMapping.query.get_or_404(mapping_id)
-    account_ids = [
-        account.id for account in
-        BoostyAccount.query.join(BoostyAccountLink).all()
-    ]
-    guild_id = mapping.guild_id
-    role_id = mapping.role_id
-    db_hub.session.delete(mapping)
-    db_hub.session.commit()
-    same_role_is_managed = BoostyDiscordRoleMapping.query.filter_by(guild_id=guild_id, role_id=role_id).count() > 0
-    if get_settings().get("boosty_discord_sync_enabled") and not same_role_is_managed:
-        for account_id in account_ids:
-            try:
-                queue_role_removal(account_id, guild_id, role_id)
-            except Exception:
-                current_app.logger.exception(
-                    "Failed to queue deleted Boosty Discord mapping role removal for account %s",
-                    account_id,
-                )
-    _queue_linked_account_role_sync()
-    audit_admin_action(current_user, "Boosty Discord role mapping {} deleted".format(mapping_id))
-    flash("Discord role mapping deleted", "success")
+    flash("\u0423\u0434\u0430\u043b\u044f\u0439\u0442\u0435 \u043f\u0440\u0430\u0432\u0438\u043b\u0430 \u043f\u043e \u0438\u043a\u043e\u043d\u043a\u0435 \u043a\u043e\u0440\u0437\u0438\u043d\u044b \u0432 \u0441\u043f\u0438\u0441\u043a\u0435 Discord roles", "info")
     return redirect(url_for("hub.boosty_discord"))
 
 

@@ -1,6 +1,9 @@
 {% extends theme("features/donations/index.html") %}
 
 {% block donations_content %}
+{% if current_tier and not auto_renew %}
+    <p class="help-block">{% trans %}Автопродление отключено. Оплаченный уровень, роль и бонусы действуют до{% endtrans %} {{ until_date|format_date }}.</p>
+{% endif %}
 
 {% for tier in tiers %}
 
@@ -11,7 +14,7 @@
         <div>
             {{ tier.description|markup }}
             <div class="patron_tier_control">
-                {% if current_tier != tier %}
+                {% if not current_tier or current_tier.id != tier.id %}
                     <form class="inline-form" method="post" {% if tier.available %} action="{{ url_for('donations.choose_tier', tier_type=tier.type) }}" {% endif %}>
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
                         <button {% if tier.available %} class="btn btn-donate" {% else %} class="btn btn-inactive" {% endif %}>
@@ -26,10 +29,10 @@
                         </button>
                     </form>
                 {% else %}
-                    <form class="inline-form" method="post" action="{{ url_for('donations.revoke_tier') }}">
+                    <form class="inline-form" method="post" action="{{ url_for('donations.revoke_tier' if auto_renew else 'donations.resume_tier') }}">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
                         <button class="btn btn-cancel">
-                            {% trans %}Отменить подписку{% endtrans %}
+                            {% if auto_renew %}{% trans %}Отключить автопродление{% endtrans %}{% else %}{% trans %}Включить автопродление{% endtrans %}{% endif %}
                         </button>
                     </form>
                 {% endif %}

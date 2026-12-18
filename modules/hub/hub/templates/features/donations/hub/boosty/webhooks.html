@@ -1,18 +1,44 @@
 {% extends theme("features/donations/hub/boosty/base.html") %}
-{% from theme('macros.html') import horizontal_field %}
-
+{% from theme('features/donations/boosty_fields.html') import field %}
+{% macro event_picker(selected, prefix) %}
+<div class="form-group boosty-wide"><label>События для отправки</label><div class="boosty-event-list">
+{% for value, label in form.events.choices %}<label class="boosty-checkbox" for="{{ prefix }}-{{ loop.index }}"><input id="{{ prefix }}-{{ loop.index }}" type="checkbox" name="events" value="{{ value }}"{% if value in selected %} checked{% endif %}> <span>{{ label }}</span></label>{% endfor %}
+</div></div>
+{% endmacro %}
 {% block boosty_content %}
-<h3>Notifications / Webhooks</h3>
-<div class="row"><div class="col-md-5"><form class="form-horizontal" method="post" action="{{ url_for('hub.boosty_webhook_add') }}">
-    {{ form.hidden_tag() }}{{ horizontal_field(form.name) }}{{ horizontal_field(form.url) }}{{ horizontal_field(form.enabled) }}{{ horizontal_field(form.secret) }}{{ horizontal_field(form.events) }}{{ horizontal_field(form.timeout_seconds) }}{{ horizontal_field(form.retry_count) }}
-    <p class="help-block">Secret не возвращается и не показывается после сохранения.</p><button class="btn btn-primary">Add endpoint</button>
-</form></div>
-<div class="col-md-7"><div class="boosty-table-wrap"><table class="table table-condensed"><thead><tr><th>Name</th><th>URL</th><th>Enabled</th><th>Last status</th><th>Last error</th><th></th></tr></thead><tbody>
-{% for endpoint in endpoints %}<tr><td colspan="6"><form method="post" action="{{ url_for('hub.boosty_webhook_edit', endpoint_id=endpoint.id) }}" class="form-inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input class="form-control input-sm" name="name" value="{{ endpoint.name }}" required><input class="form-control input-sm" name="url" value="{{ endpoint.url }}" required style="max-width:220px"><label><input type="checkbox" name="enabled"{% if endpoint.enabled %} checked{% endif %}> Enabled</label><input class="form-control input-sm" type="password" name="secret" placeholder="Secret unchanged"><select class="form-control input-sm" name="events" multiple>{% for value,label in form.events.choices %}<option value="{{ value }}"{% if value in endpoint.events %} selected{% endif %}>{{ label }}</option>{% endfor %}</select><input class="form-control input-sm" type="number" name="timeout_seconds" value="{{ endpoint.timeout_seconds }}" min="1" max="120"><input class="form-control input-sm" type="number" name="retry_count" value="{{ endpoint.retry_count }}" min="0" max="20"><button class="btn btn-xs btn-primary">Save</button></form><div>{{ endpoint.last_delivery_status or '—' }} <span class="boosty-error">{{ endpoint.last_error or '' }}</span></div>
-<form class="inline-form" method="post" action="{{ url_for('hub.boosty_webhook_test', endpoint_id=endpoint.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-xs btn-info">Test</button></form>
-<form class="inline-form" method="post" action="{{ url_for('hub.boosty_webhook_delete', endpoint_id=endpoint.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-xs btn-danger" name="confirmDialog">Delete</button></form>
-</td></tr>{% else %}<tr><td colspan="6">Endpoints не настроены</td></tr>{% endfor %}</tbody></table></div></div></div>
-
+<h3>Уведомления / Webhooks</h3>
+<details class="boosty-box"{% if not endpoints %} open{% endif %}><summary>Добавить webhook</summary>
+<form class="boosty-form" method="post" action="{{ url_for('hub.boosty_webhook_add') }}">
+{{ form.hidden_tag() }}
+{{ field(form.name, label='Название', placeholder='Например: уведомления Discord') }}
+{{ field(form.url, label='URL для доставки', type='url', placeholder='https://…') }}
+{{ field(form.secret, label='Секрет подписи', help='Не менее 16 символов. После сохранения секрет не показывается.', autocomplete='new-password') }}
+{{ field(form.enabled, label='Включено') }}
+{{ event_picker([], 'new-event') }}
+{{ field(form.timeout_seconds, label='Таймаут, секунд', min='1', max='120') }}
+{{ field(form.retry_count, label='Количество повторных попыток', min='0', max='20') }}
+<div class="boosty-wide"><button class="btn btn-primary">Добавить webhook</button></div>
+</form></details>
+<div class="boosty-stack boosty-section">
+{% for endpoint in endpoints %}
+<section class="boosty-box"><h4>{{ endpoint.name }}</h4>
+<p>Последняя доставка: {{ endpoint.last_delivery_status or 'Ещё не выполнялась' }}</p>{% if endpoint.last_error %}<p class="boosty-error">{{ endpoint.last_error }}</p>{% endif %}
+<details><summary>Настройки webhook</summary>
+<form class="boosty-form" method="post" action="{{ url_for('hub.boosty_webhook_edit', endpoint_id=endpoint.id) }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<div class="form-group"><label for="hook-name-{{ endpoint.id }}">Название</label><input id="hook-name-{{ endpoint.id }}" class="form-control" name="name" value="{{ endpoint.name }}" required></div>
+<div class="form-group"><label for="hook-url-{{ endpoint.id }}">URL для доставки</label><input id="hook-url-{{ endpoint.id }}" class="form-control" type="url" name="url" value="{{ endpoint.url }}" required></div>
+<div class="form-group"><label for="hook-secret-{{ endpoint.id }}">Новый секрет подписи</label><input id="hook-secret-{{ endpoint.id }}" class="form-control" type="password" name="secret" placeholder="Оставьте пустым, чтобы сохранить секрет" autocomplete="new-password" minlength="16"><p class="help-block">Текущий секрет скрыт.</p></div>
+<label class="boosty-checkbox"><input type="checkbox" name="enabled"{% if endpoint.enabled %} checked{% endif %}> Включено</label>
+{{ event_picker(endpoint.events, 'event-' ~ endpoint.id) }}
+<div class="form-group"><label for="hook-timeout-{{ endpoint.id }}">Таймаут, секунд</label><input id="hook-timeout-{{ endpoint.id }}" class="form-control" type="number" name="timeout_seconds" value="{{ endpoint.timeout_seconds }}" min="1" max="120" required></div>
+<div class="form-group"><label for="hook-retries-{{ endpoint.id }}">Количество повторных попыток</label><input id="hook-retries-{{ endpoint.id }}" class="form-control" type="number" name="retry_count" value="{{ endpoint.retry_count }}" min="0" max="20" required></div>
+<div class="boosty-wide"><button class="btn btn-primary">Сохранить</button></div>
+</form></details>
+<div class="boosty-actions"><form method="post" action="{{ url_for('hub.boosty_webhook_test', endpoint_id=endpoint.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-info">Тестовая отправка</button></form><form method="post" action="{{ url_for('hub.boosty_webhook_delete', endpoint_id=endpoint.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-danger" name="confirmDialog">Удалить</button></form></div>
+</section>
+{% else %}<p class="boosty-muted">Webhooks ещё не настроены.</p>{% endfor %}
+</div>
 <div class="boosty-section"><h3>Webhook Delivery History</h3><div class="boosty-table-wrap"><table class="table table-striped table-condensed"><thead><tr><th>Event</th><th>Endpoint</th><th>CreatedAt</th><th>LastAttemptAt</th><th>Attempts</th><th>HTTP</th><th>Status</th><th>Error</th><th></th></tr></thead><tbody>
 {% for item in deliveries %}<tr><td>{{ item.event_name }}</td><td>{{ item.endpoint.name }}</td><td>{{ item.created_at|format_datetime }}</td><td>{{ item.last_attempt_at|format_datetime if item.last_attempt_at else '—' }}</td><td>{{ item.attempts }}</td><td>{{ item.http_status or '—' }}</td><td>{{ item.status }}</td><td class="boosty-error">{{ item.last_error or '' }}</td><td>{% if item.status == 'Failed' %}<form method="post" action="{{ url_for('hub.boosty_webhook_retry', delivery_id=item.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-xs btn-primary">Retry</button></form>{% endif %}</td></tr>
 {% else %}<tr><td colspan="9">Доставок нет</td></tr>{% endfor %}</tbody></table></div></div>

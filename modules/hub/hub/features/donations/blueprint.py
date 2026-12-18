@@ -51,6 +51,12 @@ register_view(
 
 register_view(
     donations,
+    routes=["/resume_tier"],
+    view_func=PatronResumeTierView.as_view("resume_tier")
+)
+
+register_view(
+    donations,
     routes=['/qiwi_hook'],
     view_func=QiwiHook.as_view('qiwi_hook')
 )

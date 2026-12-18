@@ -39,7 +39,6 @@ hookimpl = HookimplMarker("flaskbb")
 @hookimpl
 def flaskbb_extensions(app):
     app.config.from_pyfile(configs_path + "/hub.cfg")
-    app.config.from_pyfile(configs_path + "/patron_tiers.cfg")
     app.config.from_pyfile(configs_path + "/boosty.cfg", silent=True)
     app.githubApi = create_github_api()
     commands.register_commands()

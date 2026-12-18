@@ -12,8 +12,10 @@ from .constants import OPERATION_ERROR, OPERATION_NEW, OPERATION_PENDING_LINK, S
 from .models import BoostyAccount, BoostyLinkToken, BoostyOperation, BoostySubscriptionEvent, BoostySyncState
 from .service import (
     ingest_event,
+    _apply_subscription_event,
     process_operation,
     requeue_ignored_subscription_upgrades,
+    requeue_ignored_gifts,
 )
 from .settings import get_settings
 from .webhooks import queue_event
@@ -98,7 +100,7 @@ def _sync_subscribers(client, state):
                     "previousTierId": old_tier,
                 })
             if account.link and (event or state.last_subscription_sync_at is None):
-                changed_accounts.append(account)
+                changed_accounts.append(account.id)
             total_seen += 1
 
         db_hub.session.flush()
@@ -109,13 +111,13 @@ def _sync_subscribers(client, state):
 
     state.last_subscription_sync_at = now
     db_hub.session.commit()
-    for account in changed_accounts:
-        if account.link:
+    for account_id in changed_accounts:
+        if account_id:
             try:
                 from .discord_roles import queue_account_role_sync
-                queue_account_role_sync(account.id)
+                queue_account_role_sync(account_id, include_donator=True)
             except Exception:
-                logger.exception("Failed to queue subscription role sync for Boosty account %s", account.id)
+                logger.exception("Failed to queue subscription role sync for Boosty account %s", account_id)
     return total_seen
 
 
@@ -134,7 +136,7 @@ def synchronize(force=False):
     state.next_sync_at = now + datetime.timedelta(seconds=interval)
     db_hub.session.commit()
 
-    requeued = requeue_ignored_subscription_upgrades()
+    requeued = requeue_ignored_subscription_upgrades() + requeue_ignored_gifts()
     if requeued:
         logger.info(
             "Requeued %s previously ignored Boosty subscription upgrades",
@@ -162,12 +164,22 @@ def synchronize(force=False):
             reached_boundary = False
             offset = 0
             payloads = []
+            subscription_events = []
 
             for _ in range(max_pages):
                 events, extra = client.stat_events(timestamp_from, timestamp_to, page_size, offset)
                 if not events:
                     reached_boundary = True
                     break
+                for payload in sorted(events, key=lambda item: int(item.get("createdAt") or 0)):
+                    operation, created = ingest_event(payload, apply_subscription=False)
+                    if created:
+                        received_count += 1
+                        if str(payload.get("eventType") or "") in SUBSCRIPTION_EVENT_TYPES:
+                            subscription_events.append((operation.account_id, payload))
+                        if operation.status == OPERATION_NEW:
+                            received_ids.append(operation.id)
+                db_hub.session.commit()
                 payloads.extend(events)
                 next_offset = next_page_offset(offset, len(events), extra, page_size)
                 if next_offset is None:
@@ -183,14 +195,10 @@ def synchronize(force=False):
 
             subscription_account_ids = set()
             newest = max(payloads, key=lambda item: int(item.get("createdAt") or 0)) if payloads else None
-            for payload in sorted(payloads, key=lambda item: int(item.get("createdAt") or 0)):
-                operation, created = ingest_event(payload)
-                if created:
-                    received_count += 1
-                    if operation.status == OPERATION_NEW:
-                        received_ids.append(operation.id)
-                    if str(payload.get("eventType") or "") in SUBSCRIPTION_EVENT_TYPES:
-                        subscription_account_ids.add(operation.account_id)
+            for account_id, payload in sorted(subscription_events, key=lambda item: int(item[1].get("createdAt") or 0)):
+                account = BoostyAccount.query.get(account_id)
+                _apply_subscription_event(account, payload, str(payload.get("eventType") or ""))
+                subscription_account_ids.add(account_id)
             db_hub.session.commit()
 
             for operation_id in received_ids:
@@ -209,20 +217,6 @@ def synchronize(force=False):
                 .limit(100)
                 .all()
             ]
-            active_token_accounts = (
-                BoostyLinkToken.query.with_entities(BoostyLinkToken.account_id)
-                .filter(BoostyLinkToken.used_at.is_(None), BoostyLinkToken.expires_at > time_utcnow())
-            )
-            retry_ids.extend([
-                item[0] for item in
-                BoostyOperation.query.with_entities(BoostyOperation.id)
-                .filter(BoostyOperation.status == OPERATION_PENDING_LINK)
-                .filter(~BoostyOperation.account_id.in_(active_token_accounts))
-                .filter(BoostyOperation.processing_attempts < maximum_attempts)
-                .order_by(BoostyOperation.received_at.asc())
-                .limit(100)
-                .all()
-            ])
             for operation_id in set(retry_ids) - set(received_ids):
                 operation = process_operation(operation_id)
                 if operation and operation.status == "Processed":
@@ -231,7 +225,7 @@ def synchronize(force=False):
             for account_id in subscription_account_ids:
                 try:
                     from .discord_roles import queue_account_role_sync
-                    queue_account_role_sync(account_id)
+                    queue_account_role_sync(account_id, include_donator=True)
                 except Exception:
                     logger.exception("Failed to queue event-driven role sync for Boosty account %s", account_id)
 

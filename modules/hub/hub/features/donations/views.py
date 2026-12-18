@@ -1,3 +1,9 @@
+from .tiers import get_patron_tiers, get_patron_tier
+from .models import DonationTier
+from .catalogue_state import catalogue_ready, subscription_renewal_ready
+from .renewal import auto_renew_enabled, change_auto_renew
+from .boosty.role_policy import has_active_forum_subscription
+from .boosty.discord_roles import notify_player_role_change
 import copy
 import datetime
 from dateutil import relativedelta
@@ -164,10 +170,13 @@ class PatronView(UserDonationsView):
         if not player:
             abort(404)
 
-        if player.patron_type_id:
-            tier = current_app.config["PATRON_TIERS"][player.patron_type_id - 1]
+        if has_active_forum_subscription(player.patron_type_id, player.patron_until_date):
+            tier = get_patron_tier(player.patron_type_id)
         else:
             return redirect(url_for("donations.choose_tier"))
+        if tier is None:
+            return redirect(url_for("donations.choose_tier"))
+        until_date = None
         if player.patron_until_date:
             until_date = datetime.datetime.combine(player.patron_until_date, datetime.time())
 
@@ -175,6 +184,7 @@ class PatronView(UserDonationsView):
             "features/donations/patron.html",
             tier=tier,
             until_date=until_date,
+            auto_renew=auto_renew_enabled(player),
             **self.get_args())
 
 
@@ -199,18 +209,18 @@ class PatronChooseTierView(UserDonationsView):
     decorators = [login_required]
 
     def get(self):
-        tiers = copy.deepcopy(current_app.config["PATRON_TIERS"])
+        tiers = copy.deepcopy(get_patron_tiers())
 
         current_tier = None
         player = get_player_by_discord(current_user.discord)
         if not player:
             abort(404)
-        if player.patron_type_id:
-            current_tier = tiers[player.patron_type_id - 1]
+        if has_active_forum_subscription(player.patron_type_id, player.patron_until_date):
+            current_tier = get_patron_tier(player.patron_type_id)
 
         available_points = get_player_points_sum(player)
         if player.patron_type_charged_id:
-            charged_tier = tiers[player.patron_type_charged_id - 1]
+            charged_tier = get_patron_tier(player.patron_type_charged_id)
             for tier in tiers:
                 tier["charge_amount"] = _evaluate_charge_amount(tier, charged_tier, player.patron_until_date)
                 tier["available"] = (available_points >= tier["charge_amount"])
@@ -223,19 +233,30 @@ class PatronChooseTierView(UserDonationsView):
             "features/donations/choose_patron_tier.html",
             tiers=tiers,
             current_tier=current_tier,
+            auto_renew=auto_renew_enabled(player),
+            until_date=player.patron_until_date,
             **self.get_args())
 
     def post(self):
         tier_type = request.args["tier_type"]
-        patron_type: PatronType = db_hub.session.query(PatronType).filter(PatronType.type == tier_type).one_or_none()
+        if catalogue_ready():
+            record = DonationTier.query.filter_by(type=tier_type, deleted_at=None, enabled=True).first()
+            patron_type = PatronType.query.get(record.id) if record else None
+        else:
+            patron_type = PatronType.query.filter_by(type=tier_type).one_or_none()
         player = get_player_by_discord(current_user.discord)
         if not patron_type or not player:
             abort(404)
 
-        tiers = current_app.config["PATRON_TIERS"]
-        tier = tiers[patron_type.id - 1]
-        charged_tier = player.patron_type_charged_id and tiers[player.patron_type_charged_id - 1]
+        tiers = get_patron_tiers()
+        tier = get_patron_tier(patron_type.id)
+        if tier is None or not tier["enabled"]:
+            abort(404)
+        charged_tier = get_patron_tier(player.patron_type_charged_id)
         charge_amount = _evaluate_charge_amount(tier, charged_tier, player.patron_until_date)
+        was_active = has_active_forum_subscription(player.patron_type_id, player.patron_until_date)
+        renewal_ready = subscription_renewal_ready()
+        renewal_enabled = auto_renew_enabled(player)
 
         if charge_amount > 0:
             reason = f"Подписка патрона уровня {tier['title']}"
@@ -244,16 +265,20 @@ class PatronChooseTierView(UserDonationsView):
                 flash(_(f"Недостаточно опиксов для подписки уровня {tier['title']}"), "danger")
                 return redirect(url_for("donations.patron"))
 
-        if not player.patron_type_charged_id or player.patron_type_charged_id < patron_type.id:
-            player.patron_type_charged_id = patron_type.id
-        player.patron_type_id = patron_type.id
+        if not charged_tier or charged_tier["price_opyxes"] < tier["price_opyxes"]:
+            player.patron_type_charged = patron_type
+        player.patron_type = patron_type
+        if renewal_ready:
+            player.patron_auto_renew = renewal_enabled if was_active else True
 
         if not player.patron_until_date or player.patron_until_date <= datetime.datetime.utcnow().date():
             player.patron_until_date = datetime.datetime.utcnow().date() + relativedelta.relativedelta(months=1)
 
         db_hub.session.add(player)
         db_hub.session.commit()
+        player_id = player.id
         db_hub.session.expunge(player)
+        notify_player_role_change(player_id)
 
         notify_user_about_patron_tier_update(player)
         report_patron_tier_update(player)
@@ -264,18 +289,28 @@ class PatronChooseTierView(UserDonationsView):
 
 class PatronRevokeTierView(UserDonationsView):
     decorators = [login_required]
+    renewal_enabled = False
 
     def post(self):
         player = get_player_by_discord(current_user.discord)
-        player.patron_type = None
-        db_hub.session.commit()
-        db_hub.session.expunge(player)
-
+        if player is None:
+            abort(404)
+        try:
+            player = change_auto_renew(player.id, self.renewal_enabled)
+        except ValueError as exc:
+            flash(str(exc), "warning")
+            return redirect(url_for("donations.patron"))
+        # No role update: the paid level, balance and end date are unchanged.
         notify_user_about_patron_tier_update(player)
         report_patron_tier_update(player)
-        update_patron_role(player)
-
+        message = "Автопродление включено" if self.renewal_enabled else (
+            "Автопродление отключено. Подписка, роль и бонусы сохраняются до конца оплаченного срока.")
+        flash(message, "success")
         return redirect(url_for("donations.patron"))
+
+
+class PatronResumeTierView(PatronRevokeTierView):
+    renewal_enabled = True
 
 
 class CreatePayment(UserDonationsView):

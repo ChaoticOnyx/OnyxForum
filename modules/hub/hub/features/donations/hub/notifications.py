@@ -9,6 +9,7 @@ from flaskbb.utils.helpers import discord_task
 from flaskbb.extensions import discordClient, db_hub
 from flaskbb.utils.settings import flaskbb_config
 
+from hub.features.donations.renewal import auto_renew_enabled
 from hub.features.donations.utils import get_donations_host_user, get_player_points_sum
 from hub.models import PatronType, PointsTransaction, MoneyTransaction, Player
 
@@ -101,6 +102,7 @@ async def notify_user_about_points_transaction(initiator: User, transaction: Poi
 async def notify_user_about_patron_tier_update(player: Player):
     assert player
 
+    auto_renew = auto_renew_enabled(player)
     host = await get_donations_host_user()
     embed = discord.Embed()
     
@@ -110,12 +112,18 @@ async def notify_user_about_patron_tier_update(player: Player):
 
     if player.patron_type:
         patron_role = await __get_discord_role(player.patron_type.discord_role)
-        embed.color=patron_role.color
+        if patron_role:
+            embed.color = patron_role.color
         local_date = datetime.combine(player.patron_until_date, time()).astimezone(tz.tzlocal())
-        embed.add_field(name=patron_role.name, value=f"Следующее списание опиксов произойдет {local_date.strftime('%d.%m.%y')}")
+        period_message = (f"Следующее списание опиксов произойдет {local_date.strftime('%d.%m.%y')}" if auto_renew else
+            f"Автопродление отключено. Подписка, роль и бонусы действуют до {local_date.strftime('%d.%m.%y')}; новых списаний не будет.")
+        embed.add_field(name=patron_role.name if patron_role else player.patron_type.type, value=period_message)
         host_title= "Подписка " + \
                     f"{user.name}#{user.discriminator} обновлена" if user else "неизвестного пользователя обновлена"
         user_title= "Ваша подписка Onyx обновлена"
+        if not auto_renew:
+            host_title = "Автопродление подписки отключено"
+            user_title = "Автопродление подписки Onyx отключено"
     else:
         host_title= "Подписка " + \
                     f"{user.name}#{user.discriminator} отменена" if user else "неизвестного пользователя отменена"
@@ -176,11 +184,13 @@ async def report_patron_tier_update(player: Player):
     
     db_hub.session.add(player)
     db_hub.session.refresh(player)
+    auto_renew = auto_renew_enabled(player)
     if not player.patron_type:
         await reports_channel.send(f"**{player.get_str()}** снята подписка")
     else:
         patron_role = await __get_discord_role(player.patron_type.discord_role)
         local_date = datetime.combine(player.patron_until_date, time()).astimezone(tz.tzlocal())
+        period_message = (f"Следующее списание опиксов **{local_date.strftime('%d.%m.%y')}**" if auto_renew else
+            f"Автопродление отключено. Оплаченный уровень, роль и бонусы действуют до **{local_date.strftime('%d.%m.%y')}**")
         await reports_channel.send(
-            f"**{player.get_str()}** стал патроном уровня **{patron_role}**.\n"
-            f"Следующее списание опиксов **{local_date.strftime('%d.%m.%y')}**")
+            f"**{player.get_str()}**: подписка уровня **{patron_role or player.patron_type.type}**.\n" + period_message)

@@ -1,0 +1,12 @@
+{% macro field(field, help='', label='', wide=false) -%}
+<div class="form-group{% if wide %} boosty-wide{% endif %}{% if field.errors %} has-error{% endif %}">
+    {% if field.type == 'BooleanField' %}
+    <label class="boosty-checkbox">{{ field() }} <span>{{ label or field.label.text }}</span></label>
+    {% else %}
+    <label for="{{ kwargs.get('id', field.id) }}">{{ label or field.label.text }}</label>
+    {{ field(class='form-control', **kwargs) }}
+    {% endif %}
+    {% if help %}<p class="help-block">{{ help }}</p>{% endif %}
+    {% for error in field.errors %}<p class="help-block boosty-error">{{ error }}</p>{% endfor %}
+</div>
+{%- endmacro %}

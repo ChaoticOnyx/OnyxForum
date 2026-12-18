@@ -1,0 +1,16 @@
+{% extends theme("features/donations/hub/boosty/base.html") %}
+{% block boosty_content %}
+<h3>Boosty Tier</h3>
+<p>Уровни форумной подписки на <a href="{{ url_for('donations.choose_tier') }}">странице выбора подписки</a>. Изменения всего списка сохраняются одной кнопкой.</p>
+{% if not ready %}<div class="alert alert-warning">Для переноса текущих уровней из cfg в БД выполните миграцию <code>d32a19c74b60</code>. Действующие подписки продолжают работать.</div>
+{% else %}
+<form method="post" id="boosty-page-editor">
+{{ form.hidden_tag() }}
+<div class="boosty-toolbar"><button type="button" id="add-tier" class="btn btn-primary"><i class="fa fa-plus"></i> Добавить уровень</button></div>
+<div id="editor-message" class="help-block" role="status" aria-live="polite"></div>
+<div id="tier-list" class="boosty-editor-list"></div>
+<div class="boosty-page-footer"><button type="submit" class="btn btn-primary">Сохранить все изменения</button><span id="save-state" class="boosty-muted"></span></div>
+</form>
+{% set editor_mode='tiers' %}{% include theme('features/donations/hub/boosty/editor_script.html') %}
+{% endif %}
+{% endblock %}

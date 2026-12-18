@@ -3,9 +3,9 @@ import datetime
 from flaskbb.utils.database import UTCDateTime
 from flaskbb.utils.helpers import time_utcnow
 from flaskbb.extensions import db, db_hub
-from sqlalchemy import Column, ForeignKey, String, Integer, Float, Date, text, Text, ForeignKeyConstraint
-from sqlalchemy.dialects.mysql import VARCHAR
-from sqlalchemy.orm import relationship
+from sqlalchemy import Column, ForeignKey, String, Integer, Float, Date, text, Text, ForeignKeyConstraint, Boolean
+from sqlalchemy.dialects.mysql import VARCHAR, TEXT as MySQLText
+from sqlalchemy.orm import relationship, deferred
 
 
 class DiscordRole(db_hub.Model):
@@ -66,6 +66,8 @@ class Player(db_hub.Model):
     patron_type_id = Column('patron_type', ForeignKey('patron_types.id'), index=True, server_default=text("0"))
     patron_type_charged_id = Column('patron_type_charged', ForeignKey('patron_types.id'))
     patron_until_date = Column(Date, nullable=True)
+    # Deferred so the migration can run with the new code against old schema.
+    patron_auto_renew = deferred(Column(Boolean, nullable=False, server_default=text("1")))
 
     discord_user: DiscordUser = relationship('DiscordUser', lazy='immediate')
     patron_type: PatronType = relationship('PatronType', lazy='immediate', primaryjoin='Player.patron_type_id == PatronType.id')
@@ -124,7 +126,8 @@ class PointsTransaction(db_hub.Model):
     type_id = Column('type', ForeignKey('points_transactions_types.id'), nullable=False, index=True)
     datetime = Column('datetime', UTCDateTime(timezone=True), nullable=False, default=datetime.datetime.utcnow)
     change = Column('change', Float, nullable=False)
-    comment = Column('comment', Text)
+    comment = Column('comment', Text().with_variant(
+        MySQLText(charset='utf8mb4', collation='utf8mb4_unicode_ci'), 'mysql'))
 
     player = relationship('Player', lazy='immediate')
     type = relationship('PointsTransactionType', lazy='immediate')

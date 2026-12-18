@@ -22,6 +22,7 @@ OPERATION_SUBSCRIPTION = "Subscription"
 OPERATION_SUBSCRIPTION_RENEWAL = "SubscriptionRenewal"
 OPERATION_SUBSCRIPTION_UPGRADE = "SubscriptionUpgrade"
 OPERATION_GIFT_PURCHASE = "GiftPurchase"
+OPERATION_GIFT_RECEIVED = "GiftReceived"
 OPERATION_SUBSCRIPTION_ENDED = "SubscriptionEnded"
 OPERATION_PAYOUT = "Payout"
 OPERATION_PAYOUT_ERROR = "PayoutError"
@@ -32,6 +33,7 @@ POINTS_OPERATION_TYPES = (
     OPERATION_SUBSCRIPTION,
     OPERATION_SUBSCRIPTION_RENEWAL,
     OPERATION_SUBSCRIPTION_UPGRADE,
+    OPERATION_GIFT_RECEIVED,
 )
 
 EVENT_OPERATION_TYPES = {
@@ -40,6 +42,7 @@ EVENT_OPERATION_TYPES = {
     "recurrent": OPERATION_SUBSCRIPTION_RENEWAL,
     "up_subscription": OPERATION_SUBSCRIPTION_UPGRADE,
     "buy_gift": OPERATION_GIFT_PURCHASE,
+    "get_gift": OPERATION_GIFT_RECEIVED,
     "unsubscribe": OPERATION_SUBSCRIPTION_ENDED,
     "payout": OPERATION_PAYOUT,
     "payout_error": OPERATION_PAYOUT_ERROR,
@@ -50,11 +53,13 @@ POINTS_EVENT_TYPES = frozenset((
     "subscribe",
     "recurrent",
     "up_subscription",
+    "get_gift",
 ))
 SUBSCRIPTION_EVENT_TYPES = frozenset((
     "subscribe",
     "recurrent",
     "up_subscription",
+    "get_gift",
     "unsubscribe",
 ))
 

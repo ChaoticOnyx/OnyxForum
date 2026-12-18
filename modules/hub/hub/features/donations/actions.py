@@ -28,6 +28,8 @@ def add_donation_and_notify(
     notify_user_about_points_transaction(None if registered_by is None else registered_by._get_current_object(), points_transaction)
     if points_transaction.player.discord_user_id:
         discord_tasks.add_opyxholder_role(points_transaction.player.discord_user_id)
+    from .boosty.discord_roles import notify_player_role_change
+    notify_player_role_change(points_transaction.player_id)
     registered_by_str = ""
     if registered_by is not None:
         registered_by_str = "registered_by: {user} ({user_discord_id}), ".format(
@@ -96,6 +98,8 @@ def dispatch_points_transaction_notifications(
     notify_user_about_points_transaction(registered_by_user, points_transaction)
     if points_transaction.player.discord_user_id and points_transaction.change > 0:
         discord_tasks.add_opyxholder_role(points_transaction.player.discord_user_id)
+    from .boosty.discord_roles import notify_player_role_change
+    notify_player_role_change(points_transaction.player_id)
     registered_by_str = ""
     if registered_by_user is not None:
         registered_by_str = "registered_by: {user} ({user_discord_id}), ".format(
@@ -116,7 +120,10 @@ def dispatch_points_transaction_notifications(
             reason=points_transaction.comment))
 
 
-def try_charge_points_transaction_and_notify(player: Player, amount: float, reason: str, registered_by: Optional[User] = None):
+def try_charge_points_transaction_and_notify(
+    player: Player, amount: float, reason: str, registered_by: Optional[User] = None,
+    *, commit: bool = True, notify: bool = True,
+):
     assert player
     assert amount > 0
     assert reason
@@ -124,4 +131,4 @@ def try_charge_points_transaction_and_notify(player: Player, amount: float, reas
     if amount > get_player_points_sum(player):
         return None
 
-    return add_points_transaction_and_notify(player, -amount, reason, registered_by)
+    return add_points_transaction_and_notify(player, -amount, reason, registered_by, commit=commit, notify=notify)

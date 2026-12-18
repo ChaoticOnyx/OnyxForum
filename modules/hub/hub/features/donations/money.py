@@ -3,6 +3,7 @@ import math
 from typing import Optional, Tuple, List
 
 from sqlalchemy import func
+from sqlalchemy.exc import SQLAlchemyError
 
 from flaskbb.extensions import db_hub
 
@@ -119,7 +120,11 @@ def add_points_transaction(
         db_hub.session.flush()
         return points_transaction
 
-    db_hub.session.commit()
+    try:
+        db_hub.session.commit()
+    except SQLAlchemyError:
+        db_hub.session.rollback()
+        raise
     db_hub.session.refresh(points_transaction)
     db_hub.session.expunge_all()
 

@@ -25,6 +25,7 @@ api = load_module("boosty_api_primitives", "api.py")
 webhook_payload = load_module("boosty_webhook_payload_primitives", "webhook_payload.py")
 formatting = load_module("boosty_formatting_primitives", "formatting.py")
 constants = load_module("boosty_constants_primitives", "constants.py")
+role_policy = load_module("boosty_role_policy_primitives", "role_policy.py")
 
 
 def settings(**overrides):
@@ -213,6 +214,38 @@ class BoostySafetyBoundaryTest(unittest.TestCase):
 
     def test_gift_purchase_is_not_a_points_event(self):
         self.assertNotIn("buy_gift", constants.POINTS_EVENT_TYPES)
+
+    def test_gift_receipt_is_a_points_and_subscription_event(self):
+        self.assertEqual(constants.EVENT_OPERATION_TYPES["get_gift"], constants.OPERATION_GIFT_RECEIVED)
+        self.assertIn("get_gift", constants.POINTS_EVENT_TYPES)
+        self.assertIn("get_gift", constants.SUBSCRIPTION_EVENT_TYPES)
+        self.assertIn(constants.OPERATION_GIFT_RECEIVED, constants.POINTS_OPERATION_TYPES)
+
+    def test_balance_policy_preserves_active_forum_subscription(self):
+        today = datetime.date(2026, 10, 14)
+        self.assertTrue(role_policy.has_active_forum_subscription(1, today + datetime.timedelta(days=1), today))
+        self.assertFalse(role_policy.has_active_forum_subscription(1, today, today))
+        self.assertFalse(role_policy.has_active_forum_subscription(None, today + datetime.timedelta(days=1), today))
+        self.assertTrue(role_policy.should_have_donator_role("BalanceBased", False, 0, True))
+        self.assertTrue(role_policy.should_have_donator_role("BalanceBased", False, 1, False))
+        self.assertFalse(role_policy.should_have_donator_role("BalanceBased", True, 0, False))
+        self.assertTrue(role_policy.should_have_donator_role("Permanent", True, 0, False))
+
+    def test_dialog_pages_are_shared_between_code_deliveries(self):
+        client = api.BoostyApiClient({"BOOSTY_API_BASE_URL": "https://unused.test", "BOOSTY_BLOG_NAME": "test"})
+        calls = []
+        def request(method, path, **kwargs):
+            calls.append(kwargs.get("params"))
+            if len(calls) == 1:
+                return {"data": [{"id": "dialog-a", "chatmate": {"id": 1}}], "extra": {"offset": "next"}}
+            return {"data": [{"id": "dialog-b", "chatmate": {"id": 2}}], "extra": {"isLast": True}}
+        client.request = request
+        self.assertEqual(client.find_dialog_id(1), "dialog-a")
+        self.assertEqual(client.find_dialog_id(2), "dialog-b")
+        self.assertEqual(client.find_dialog_id(1), "dialog-a")
+        self.assertIsNone(client.find_dialog_id(999))
+        self.assertEqual(len(calls), 2)
+        client.close()
 
     def test_subscription_upgrade_is_a_points_and_subscription_event(self):
         self.assertEqual(

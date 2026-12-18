@@ -434,6 +434,10 @@ def configure_errorhandlers(app):
 
     @app.errorhandler(500)
     def server_error_page(error):
+        # Navigation hooks query both the forum and hub databases. Recover
+        # failed sessions before rendering, preserving the original error.
+        for database in (db, db_hub, db_onyx, db_openkeep):
+            database.session.rollback()
         return render_template("errors/server_error.html"), 500
 
     app.pluggy.hook.flaskbb_errorhandlers(app=app)

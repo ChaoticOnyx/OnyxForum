@@ -7,6 +7,7 @@ from wtforms import (
     BooleanField,
     DecimalField,
     IntegerField,
+    HiddenField,
     PasswordField,
     SelectField,
     SelectMultipleField,
@@ -25,7 +26,7 @@ class BoostySettingsForm(FlaskForm):
     automatic_opyx_enabled = BooleanField("Automatic Opyx Processing Enabled")
     opyx_rate = DecimalField("1 RUB = X Opyx", validators=[DataRequired(), NumberRange(min=0)], places=6)
     rounding = SelectField("Rounding", choices=[("floor", "Floor"), ("ceil", "Ceiling"), ("half_up", "Nearest")])
-    minimum_donation = DecimalField("Minimum donation amount", validators=[DataRequired(), NumberRange(min=0)], places=2)
+    minimum_donation = DecimalField("Minimum donation amount", validators=[NumberRange(min=0)], places=2)
     maximum_opyx_enabled = BooleanField("Maximum Opyx per operation enabled")
     maximum_opyx = DecimalField("Maximum Opyx per operation", validators=[Optional(), NumberRange(min=0)], places=2)
     bonus_enabled = BooleanField("Bonus rules enabled")
@@ -35,9 +36,6 @@ class BoostySettingsForm(FlaskForm):
     link_token_ttl_minutes = IntegerField("Token TTL (minutes)", validators=[DataRequired(), NumberRange(min=5, max=10080)])
 
     discord_sync_enabled = BooleanField("Discord Role Synchronization Enabled")
-    discord_guild_id = StringField("Discord Guild / Server ID", validators=[Optional(), Length(max=64)])
-    donator_role_id = StringField("Donator / Has Opyx Role ID", validators=[Optional(), Length(max=64)])
-    donator_role_mode = SelectField("Donator Role Mode", choices=[("Permanent", "Permanent"), ("BalanceBased", "BalanceBased")])
 
     outgoing_webhooks_enabled = BooleanField("Outgoing Webhooks Enabled")
 
@@ -64,17 +62,10 @@ class BoostySettingsForm(FlaskForm):
         if self.maximum_opyx_enabled.data and (field.data is None or field.data <= Decimal("0")):
             raise ValidationError("Maximum Opyx must be greater than zero when the cap is enabled")
 
-    def validate_discord_guild_id(self, field):
-        if field.data and not field.data.isdigit():
-            raise ValidationError("Discord guild ID must be numeric")
-
-    def validate_donator_role_id(self, field):
-        if field.data and not field.data.isdigit():
-            raise ValidationError("Discord role ID must be numeric")
 
 
 class BoostyLinkTokenForm(FlaskForm):
-    token = StringField("Boosty one-time token", validators=[DataRequired(), Length(min=20, max=128)])
+    token = StringField("Одноразовый код из сообщения Boosty", validators=[DataRequired(), Length(min=20, max=128)])
     submit = SubmitField("Link Boosty account")
 
 
@@ -87,16 +78,15 @@ class BoostyLinkTokenRequestForm(FlaskForm):
 
 
 class ManualLinkForm(FlaskForm):
-    boosty_account_id = IntegerField("Boosty account", validators=[DataRequired()])
-    forum_user_id = IntegerField("Forum user ID", validators=[DataRequired()])
+    boosty_account_id = SelectField("Boosty-аккаунт", coerce=int, validators=[DataRequired()])
+    forum_user_id = IntegerField("ID пользователя форума", validators=[DataRequired()])
     submit = SubmitField("Link account")
 
 
 class DiscordRoleMappingForm(FlaskForm):
-    guild_id = StringField("Guild ID", validators=[DataRequired(), Length(max=64)])
-    tier_id = StringField("Boosty tier ID", validators=[DataRequired(), Length(max=64)])
-    tier_name = StringField("Boosty tier name", validators=[Optional(), Length(max=255)])
-    role_id = StringField("Discord role ID", validators=[DataRequired(), Length(max=64)])
+    guild_id = StringField("Сервер Discord", validators=[DataRequired(), Length(max=64)])
+    tier_id = SelectField("Уровень подписки Boosty", validators=[DataRequired()])
+    role_id = StringField("Роль Discord", validators=[DataRequired(), Length(max=64)])
     enabled = BooleanField("Enabled", default=True)
     submit = SubmitField("Save mapping")
 
@@ -116,7 +106,7 @@ class WebhookEndpointForm(FlaskForm):
     secret = PasswordField("Secret", validators=[Optional(), Length(min=16, max=512)])
     events = SelectMultipleField("Events", choices=endpoint_event_choices(), validators=[DataRequired()])
     timeout_seconds = IntegerField("Timeout (seconds)", validators=[DataRequired(), NumberRange(min=1, max=120)])
-    retry_count = IntegerField("Retry count", validators=[DataRequired(), NumberRange(min=0, max=20)])
+    retry_count = IntegerField("Retry count", validators=[ NumberRange(min=0, max=20)])
     submit = SubmitField("Save endpoint")
 
     def validate_url(self, field):
@@ -133,3 +123,37 @@ class CorrectionForm(FlaskForm):
     amount = DecimalField("Opyx amount", validators=[DataRequired()])
     reason = TextAreaField("Reason", validators=[DataRequired(), Length(min=3, max=2000)])
     submit = SubmitField("Create correction")
+
+
+class DonatorRoleForm(FlaskForm):
+    guild_id = StringField("Сервер Discord", validators=[DataRequired(), Length(max=64)])
+    role_id = StringField("Роль донатера", validators=[DataRequired(), Length(max=64)])
+    mode = SelectField("Когда выдавать роль", choices=[
+        ("Permanent", "Навсегда после первого начисления"),
+        ("BalanceBased", "Пока есть опиксы или активная подписка форума"),
+    ])
+    enabled = BooleanField("Включено", default=True)
+
+    def validate_guild_id(self, field):
+        if not field.data.isdigit():
+            raise ValidationError("Укажите числовой ID сервера Discord")
+
+    def validate_role_id(self, field):
+        if not field.data.isdigit():
+            raise ValidationError("Укажите числовой ID роли Discord")
+
+
+class PatronTierForm(FlaskForm):
+    title = StringField("Название", validators=[DataRequired(), Length(max=255)])
+    description = TextAreaField("Описание (Markdown)", validators=[Optional(), Length(max=20000)])
+    image = StringField("URL изображения", validators=[Optional(), URL(), Length(max=2048)])
+    price_opyxes = IntegerField("Стоимость в опиксах / месяц", validators=[NumberRange(min=1)])
+    discord_role = StringField("Роль уровня в Discord", validators=[Optional(), Length(max=50)])
+
+    def validate_discord_role(self, field):
+        if field.data and not field.data.isdigit():
+            raise ValidationError("Укажите числовой ID роли Discord")
+
+
+class PageSaveForm(FlaskForm):
+    payload = HiddenField(validators=[DataRequired(), Length(max=2000000)])

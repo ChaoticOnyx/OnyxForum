@@ -22,7 +22,7 @@
 </div>
 
 <div class="boosty-grid">
-    <div class="boosty-card"><small>Integration Health</small><strong class="boosty-health-{{ dashboard.health }}">{{ dashboard.health }}</strong></div>
+    <div class="boosty-card"><small>Integration Health</small><strong class="boosty-health-{{ dashboard.health }} boosty-health-tip" tabindex="0" title="{{ dashboard.healthReasons|join('; ') if dashboard.healthReasons else 'Интеграция работает штатно' }}">{{ dashboard.health }} ⓘ<span class="boosty-tooltip" role="tooltip">{% for reason in dashboard.healthReasons %}<span style="display:block">{{ reason }}</span>{% else %}Интеграция работает штатно{% endfor %}</span></strong></div>
     <div class="boosty-card"><small>Доход сегодня</small><strong>{{ dashboard.todayRevenue }} ₽</strong></div>
     <div class="boosty-card"><small>Доход за неделю</small><strong>{{ dashboard.weekRevenue }} ₽</strong></div>
     <div class="boosty-card"><small>Доход за месяц</small><strong>{{ dashboard.monthRevenue }} ₽</strong></div>

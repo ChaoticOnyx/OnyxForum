@@ -16,6 +16,7 @@ from .constants import (
     POINTS_OPERATION_TYPES,
     WEBHOOK_FAILED,
 )
+from .settings import get_settings
 from .models import (
     BoostyAccount,
     BoostyAccountLink,
@@ -125,15 +126,24 @@ def dashboard(period="month", date_from=None, date_to=None):
     failed_operations = BoostyOperation.query.filter_by(status=OPERATION_ERROR).count()
     discord_failures = BoostyDiscordAction.query.filter_by(status=DISCORD_FAILED).count()
     webhook_failures = BoostyWebhookDelivery.query.filter_by(status=WEBHOOK_FAILED).count()
-    stale_after = datetime.timedelta(seconds=180)
-    if state and state.last_successful_sync_at:
-        stale_after = datetime.timedelta(seconds=max(180, int((state.next_sync_at - state.last_successful_sync_at).total_seconds()) * 3) if state.next_sync_at else 180)
+    interval = int(get_settings().get("boosty_polling_interval") or 60)
+    stale_after = datetime.timedelta(seconds=max(180, interval * 3))
+    health_reasons = []
+    if not get_settings().get("boosty_integration_enabled"):
+        health_reasons.append("Интеграция Boosty отключена")
     if state and state.last_error:
-        health = "Error"
-    elif failed_operations or discord_failures or webhook_failures or not state or not state.last_successful_sync_at or state.last_successful_sync_at + stale_after < now:
-        health = "Warning"
-    else:
-        health = "Healthy"
+        health_reasons.append("Ошибка синхронизации: {}".format(state.last_error))
+    if failed_operations:
+        health_reasons.append("Ошибки обработки операций: {}".format(failed_operations))
+    if discord_failures:
+        health_reasons.append("Ошибки выдачи ролей Discord: {}".format(discord_failures))
+    if webhook_failures:
+        health_reasons.append("Ошибки доставки вебхуков: {}".format(webhook_failures))
+    if not state or not state.last_successful_sync_at:
+        health_reasons.append("Успешная синхронизация ещё не выполнялась")
+    elif state.last_successful_sync_at + stale_after < now:
+        health_reasons.append("Нет успешной синхронизации более {} секунд".format(int(stale_after.total_seconds())))
+    health = "Error" if state and state.last_error else "Warning" if health_reasons else "Healthy"
 
     local_now = now.astimezone(get_timezone())
     today_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(datetime.timezone.utc)
@@ -166,6 +176,7 @@ def dashboard(period="month", date_from=None, date_to=None):
         "discordFailures": discord_failures,
         "webhookFailures": webhook_failures,
         "health": health,
+        "healthReasons": health_reasons,
         "state": state,
         "lastOperation": BoostyOperation.query.order_by(BoostyOperation.received_at.desc()).first(),
         "chart": _chart(start, end),

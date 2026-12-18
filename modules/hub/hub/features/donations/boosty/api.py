@@ -89,6 +89,9 @@ class BoostyApiClient:
         self.user_agent = str(config.get("BOOSTY_API_USER_AGENT", "onyx-forum-boosty/1.0"))
         self.state_path = config.get("BOOSTY_AUTH_STATE_PATH")
         self.session = requests.Session()
+        self._dialog_ids = {}
+        self._dialog_offset = 0
+        self._dialogs_complete = False
         self.session.headers.update({
             "Accept": "application/json, text/plain, */*",
             "User-Agent": self.user_agent,
@@ -265,20 +268,31 @@ class BoostyApiClient:
         return payload.get("data") or [], payload
 
     def find_dialog_id(self, boosty_user_id, max_pages=20):
-        offset = 0
+        user_id = str(boosty_user_id)
+        if user_id in self._dialog_ids:
+            return self._dialog_ids[user_id]
+        if self._dialogs_complete:
+            return None
+        offset = self._dialog_offset
         for _ in range(max_pages):
             payload = self.request("GET", "/v1/dialog/", params={"offset": offset} if offset else None)
             for dialog in payload.get("data") or []:
                 chatmate = dialog.get("chatmate") or {}
-                if str(chatmate.get("id")) == str(boosty_user_id):
-                    return str(dialog.get("id"))
+                if chatmate.get("id") is not None and dialog.get("id") is not None:
+                    self._dialog_ids[str(chatmate["id"])] = str(dialog["id"])
             extra = payload.get("extra") or {}
             if extra.get("isLast") is True:
-                break
+                self._dialogs_complete = True
             next_offset = extra.get("offset")
             if next_offset in (None, offset, str(offset)):
+                self._dialogs_complete = True
+            if not self._dialogs_complete:
+                offset = next_offset
+                self._dialog_offset = offset
+            if user_id in self._dialog_ids:
+                return self._dialog_ids[user_id]
+            if self._dialogs_complete:
                 break
-            offset = next_offset
         return None
 
     def send_dialog_message(self, dialog_id, message):

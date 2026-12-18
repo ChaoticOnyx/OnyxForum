@@ -26,6 +26,8 @@ DEFAULT_SETTINGS = {
     "boosty_discord_guild_id": "",
     "boosty_donator_role_id": "",
     "boosty_donator_role_mode": "Permanent",
+    "boosty_donator_roles": "",
+    "boosty_patron_tiers": "",
     "boosty_outgoing_webhooks_enabled": False,
 }
 DEFAULT_SETTINGS.update(MESSAGE_DEFAULTS)
@@ -50,6 +52,8 @@ def _donator_mode_choices():
 
 
 PLUGIN_SETTINGS = {
+    "boosty_donator_roles": _setting("", SettingValueType.string, "Discord donator roles", "Managed in Discord roles."),
+    "boosty_patron_tiers": _setting("", SettingValueType.string, "Forum subscription tiers", "Managed in Boosty Tier."),
     "boosty_integration_enabled": _setting(False, SettingValueType.boolean, "Boosty integration enabled", "Global Boosty polling switch."),
     "boosty_polling_interval": _setting(60, SettingValueType.integer, "Boosty polling interval", "Polling interval in seconds; the cfg value is used as the installation default.", {"min": 60}),
     "boosty_automatic_opyx_enabled": _setting(True, SettingValueType.boolean, "Automatic Opyx processing", "Automatically credit linked donations."),

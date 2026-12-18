@@ -7,7 +7,8 @@ from .features.donations.boosty.views import (
     BoostyDashboardApiView, BoostyDashboardView, BoostyDiscordView,
     BoostyIssuesView, BoostyLinksView, BoostyOperationDetailView,
     BoostyOperationsApiView, BoostyOperationsView, BoostySettingsView,
-    BoostyStatisticsView, BoostyWebhooksView, admin_required,
+    BoostyStatisticsView, BoostyWebhooksView, BoostyTiersView, admin_required,
+    save_patron_tier, save_donator_role, delete_donator_role, search_forum_users, discord_guild_metadata, delete_discord_rule_now,
     correct_operation, delete_role_mapping, delete_webhook, ignore_operation,
     link_account_manually, operation_preview, retry_discord,
     retry_operation, retry_webhook, run_reconciliation, save_role_mapping,
@@ -195,3 +196,12 @@ register_view(hub, routes=["/donations/boosty/webhooks/<int:endpoint_id>/delete"
 register_view(hub, routes=["/donations/boosty/webhooks/<int:endpoint_id>/test"], view_func=admin_required(test_webhook), endpoint="boosty_webhook_test", methods=["POST"])
 register_view(hub, routes=["/donations/boosty/webhook-deliveries/<int:delivery_id>/retry"], view_func=admin_required(retry_webhook), endpoint="boosty_webhook_retry", methods=["POST"])
 register_view(hub, routes=["/donations/boosty/reconcile"], view_func=admin_required(run_reconciliation), endpoint="boosty_reconcile", methods=["POST"])
+
+register_view(hub, routes=["/donations/boosty/tiers"], view_func=BoostyTiersView.as_view("boosty_tiers"))
+register_view(hub, routes=["/donations/boosty/tiers/<tier_type>"], view_func=admin_required(save_patron_tier), endpoint="boosty_tier_edit", methods=["POST"])
+register_view(hub, routes=["/donations/boosty/discord/donator"], view_func=admin_required(save_donator_role), endpoint="boosty_donator_save", methods=["POST"])
+register_view(hub, routes=["/donations/boosty/discord/donator/<guild_id>/delete"], view_func=admin_required(delete_donator_role), endpoint="boosty_donator_delete", methods=["POST"])
+register_view(hub, routes=["/donations/boosty/links/users"], view_func=admin_required(search_forum_users), endpoint="boosty_search_users", methods=["GET"])
+
+register_view(hub, routes=["/donations/boosty/discord/guilds/<guild_id>"], view_func=admin_required(discord_guild_metadata), endpoint="boosty_discord_guild", methods=["GET"])
+register_view(hub, routes=["/donations/boosty/discord/rules/<kind>/<int:rule_id>/delete"], view_func=admin_required(delete_discord_rule_now), endpoint="boosty_discord_rule_delete", methods=["POST"])

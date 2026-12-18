@@ -1,31 +1,32 @@
 {% extends theme("features/donations/index.html") %}
-{% from theme('macros.html') import horizontal_field %}
-
+{% from theme('features/donations/boosty_fields.html') import field %}
 {% block donations_content %}
-<div class="panel page-panel"><div class="panel-heading page-head">Boosty ↔ Forum</div><div class="panel-body">
-    <div class="row">
-        <div class="col-md-6">
-            <h4>Привязать Boosty-аккаунт</h4>
-            <p>Введите одноразовый код из личного сообщения Boosty. После привязки ожидающие операции будут обработаны автоматически.</p>
-            <form method="post" class="form-horizontal">
-                {{ form.hidden_tag() }}
-                <input type="hidden" name="action" value="link">
-                {{ horizontal_field(form.token) }}
-                <div class="form-group"><div class="col-sm-offset-4 col-sm-8"><button class="btn btn-primary" type="submit">Привязать Boosty-аккаунт</button></div></div>
-            </form>
-        </div>
-        <div class="col-md-6">
-            <h4>Запросить новый код</h4>
-            <p>Если предыдущий код истёк, укажите email вашего Boosty-аккаунта. Новый код придёт в личные сообщения Boosty.</p>
-            <form method="post" class="form-horizontal">
-                {{ request_form.hidden_tag() }}
-                <input type="hidden" name="action" value="request_token">
-                {{ horizontal_field(request_form.email) }}
-                <div class="form-group"><div class="col-sm-offset-4 col-sm-8"><button class="btn btn-default" type="submit">Запросить новый токен</button></div></div>
-            </form>
-            <p class="help-block">Страница привязки: <a href="{{ link_url }}">{{ link_url }}</a></p>
-        </div>
-    </div>
-    <h4>Связанные аккаунты</h4><ul>{% for link in links %}<li>{{ link.account.name or link.account.external_id }} — {{ link.linked_at|format_datetime }}</li>{% else %}<li>Связанных Boosty аккаунтов нет</li>{% endfor %}</ul>
+{% include theme("features/donations/boosty_styles.html") %}
+<div class="panel page-panel boosty-ui"><div class="panel-heading page-head">Привязка Boosty к форуму</div><div class="panel-body">
+<p>Привяжите аккаунт один раз, чтобы получать опиксы за поддержку и роли Discord.</p>
+<div class="boosty-columns">
+    <section class="boosty-box">
+        <h4>У меня есть код</h4>
+        <p>Скопируйте одноразовый код из личного сообщения Boosty целиком.</p>
+        <form method="post" class="boosty-form">
+            {{ form.hidden_tag() }}<input type="hidden" name="action" value="link">
+            {{ field(form.token, wide=true, autocomplete='off', spellcheck='false', placeholder='Вставьте код из сообщения') }}
+            <div class="boosty-wide"><button class="btn btn-primary" type="submit">Привязать аккаунт</button></div>
+        </form>
+        <p class="help-block">После привязки ожидающие начисления обработаются автоматически.</p>
+    </section>
+    <section class="boosty-box">
+        <h4>Кода нет или он истёк</h4>
+        <p>Укажите почту, с которой вы пользуетесь Boosty. Код придёт в личные сообщения Boosty.</p>
+        <form method="post" class="boosty-form">
+            {{ request_form.hidden_tag() }}<input type="hidden" name="action" value="request_token">
+            {{ field(request_form.email, wide=true, type='email', autocomplete='email', placeholder='you@example.com') }}
+            <div class="boosty-wide"><button class="btn btn-default" type="submit">Запросить новый код</button></div>
+        </form>
+        <p class="help-block">Проверьте диалоги в Boosty. При повторном запросе используйте последний полученный код.</p>
+    </section>
+</div>
+<h4 class="boosty-section">Связанные аккаунты</h4>
+{% for link in links %}<div class="boosty-linked"><strong>{{ link.account.name or link.account.external_id }}</strong><br><span class="boosty-muted">Привязан {{ link.linked_at|format_datetime }}</span></div>{% else %}<p class="boosty-muted">Пока нет привязанных аккаунтов.</p>{% endfor %}
 </div></div>
 {% endblock %}

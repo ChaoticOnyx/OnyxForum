@@ -24,6 +24,7 @@ from .constants import (
     EVENT_OPERATION_TYPES,
     OPERATION_ERROR,
     OPERATION_GIFT_PURCHASE,
+    OPERATION_GIFT_RECEIVED,
     OPERATION_IGNORED,
     OPERATION_NEW,
     OPERATION_PENDING_LINK,
@@ -227,6 +228,7 @@ def _apply_subscription_event(account, payload, event_type):
         "subscribe",
         "recurrent",
         "up_subscription",
+        "get_gift",
         "unsubscribe",
     ):
         return
@@ -237,11 +239,11 @@ def _apply_subscription_event(account, payload, event_type):
         else account.tier_id
     )
     tier_id = str(payload.get("levelId")) if payload.get("levelId") is not None else None
-    if event_type in ("subscribe", "recurrent", "up_subscription"):
+    if event_type in ("subscribe", "recurrent", "up_subscription", "get_gift"):
         account.is_paid_subscriber = True
         account.subscription_status = "active"
         account.tier_id = tier_id or account.tier_id
-        if event_type == "subscribe":
+        if event_type in ("subscribe", "get_gift"):
             event_name = "Started"
         elif event_type == "up_subscription":
             event_name = "Changed"
@@ -262,7 +264,7 @@ def _apply_subscription_event(account, payload, event_type):
         subscription_status=account.subscription_status,
         observed_at=_source_datetime(payload),
     ))
-    if event_type == "subscribe":
+    if event_type in ("subscribe", "get_gift"):
         queue_event("boosty.subscription.started", {
             "boostyAccountId": account.external_id,
             "tierId": account.tier_id,
@@ -283,7 +285,7 @@ def _apply_subscription_event(account, payload, event_type):
         })
 
 
-def ingest_event(payload):
+def ingest_event(payload, apply_subscription=True):
     event_type = str(payload.get("eventType") or "")
     operation_type = EVENT_OPERATION_TYPES.get(event_type, OPERATION_UNKNOWN)
     existing = find_operation_for_event(payload)
@@ -302,7 +304,7 @@ def ingest_event(payload):
                 currency=str(current_app.config.get("BOOSTY_ACCOUNT_CURRENCY", "RUB")),
                 amount=Decimal(str(payload.get("amount") or "0")),
                 description="Boosty event ({})".format(event_type or "unknown"),
-                status=OPERATION_NEW if credits_points else OPERATION_IGNORED,
+                status=(OPERATION_PENDING_LINK if account.link is None else OPERATION_NEW) if credits_points else OPERATION_IGNORED,
                 source_created_at=_source_datetime(payload),
                 processed_at=None if credits_points else time_utcnow(),
                 raw_payload=_json_safe(payload) if current_app.config.get("BOOSTY_STORE_RAW_PAYLOAD", True) else None,
@@ -313,7 +315,12 @@ def ingest_event(payload):
             db_hub.session.flush()
             record_history(operation, "Received")
             queue_event("boosty.operation.received", operation_data(operation), operation.id)
-            _apply_subscription_event(account, payload, event_type)
+            if apply_subscription:
+                _apply_subscription_event(account, payload, event_type)
+            if operation.status == OPERATION_PENDING_LINK:
+                record_history(operation, "UserNotLinked")
+                record_history(operation, "PendingLink")
+                queue_event("boosty.donation.pending_link", operation_data(operation), operation.id)
             if not credits_points:
                 record_history(operation, "Ignored", operation.ignored_reason)
                 queue_event("boosty.operation.ignored", operation_data(operation), operation.id)
@@ -359,15 +366,17 @@ def ensure_link_token(account, settings=None, allow_reissue=False):
         .with_for_update()
         .all()
     )
-    active = next((item for item in unused if item.expires_at > now), None)
     if not allow_reissue:
         # The raw value cannot be recovered from the hash. Returning the latest
         # token without creating a replacement guarantees that polling sends
         # only the first automatic link message, even after it expires.
-        if active:
-            return active, None
-        if unused:
+        delivered = next((item for item in unused if item.message_sent_at), None)
+        if delivered:
+            return delivered, None
+        cooldown = max(int(current_app.config.get("BOOSTY_LINK_MESSAGE_RETRY_SECONDS", 60)), 15)
+        if unused and unused[0].created_at > now - datetime.timedelta(seconds=cooldown):
             return unused[0], None
+        # A failed or interrupted delivery must not suppress future attempts.
 
     for item in unused:
         if item.expires_at > now:
@@ -386,11 +395,11 @@ def ensure_link_token(account, settings=None, allow_reissue=False):
     return token, raw_token
 
 
-def _send_account_message(account_id, message, token_id=None):
+def _send_account_message(account_id, message, token_id=None, client=None):
     account = BoostyAccount.query.get(account_id)
     token = BoostyLinkToken.query.get(token_id) if token_id else None
     try:
-        with BoostyApiClient(current_app.config) as client:
+        def send(client):
             if not account.dialog_id:
                 account.dialog_id = client.find_dialog_id(
                     account.external_id,
@@ -399,6 +408,11 @@ def _send_account_message(account_id, message, token_id=None):
             if not account.dialog_id:
                 raise RuntimeError("Boosty dialog for account {} was not found".format(account.external_id))
             client.send_dialog_message(account.dialog_id, message)
+        if client is None:
+            with BoostyApiClient(current_app.config) as owned_client:
+                send(owned_client)
+        else:
+            send(client)
         if token:
             token.message_sent_at = time_utcnow()
             token.send_error = None
@@ -415,7 +429,7 @@ def _send_account_message(account_id, message, token_id=None):
         return False
 
 
-def _send_link_token(account, token, raw_token, settings):
+def _send_link_token(account, token, raw_token, settings, client=None):
     link_url = public_link_url()
     message = format_message(
         settings.get("boosty_message_token"),
@@ -430,7 +444,7 @@ def _send_link_token(account, token, raw_token, settings):
     # settings. Keep custom text, but always include the canonical full URL.
     if link_url and link_url not in message:
         message = "{}\nСтраница привязки: {}".format(message.rstrip(), link_url)
-    sent = _send_account_message(account.id, message, token.id)
+    sent = _send_account_message(account.id, message, token.id, client=client)
     operations = (
         BoostyOperation.query
         .filter_by(account_id=account.id, status=OPERATION_PENDING_LINK)
@@ -441,6 +455,82 @@ def _send_link_token(account, token, raw_token, settings):
     if operations:
         db_hub.session.commit()
     return sent
+
+
+
+def send_pending_link_tokens(limit=25):
+    """Deliver codes without waiting for history or subscriber synchronization."""
+    settings = get_settings()
+    if not settings.get("boosty_integration_enabled") or not settings.get("boosty_automatic_linking_enabled"):
+        return 0
+    now = time_utcnow()
+    cooldown = max(int(current_app.config.get("BOOSTY_LINK_MESSAGE_RETRY_SECONDS", 60)), 15)
+    delivered = BoostyLinkToken.query.with_entities(BoostyLinkToken.account_id).filter(
+        BoostyLinkToken.message_sent_at.isnot(None), BoostyLinkToken.used_at.is_(None),
+    )
+    recent = BoostyLinkToken.query.with_entities(BoostyLinkToken.account_id).filter(
+        BoostyLinkToken.created_at > now - datetime.timedelta(seconds=cooldown),
+    )
+    pending = BoostyOperation.query.with_entities(BoostyOperation.account_id).filter_by(status=OPERATION_PENDING_LINK)
+    account_ids = [row[0] for row in (
+        BoostyAccount.query.with_entities(BoostyAccount.id).outerjoin(BoostyAccountLink)
+        .filter(BoostyAccountLink.id.is_(None), BoostyAccount.id.in_(pending))
+        .filter(~BoostyAccount.id.in_(delivered), ~BoostyAccount.id.in_(recent))
+        .order_by(BoostyAccount.last_seen_at.desc()).limit(limit).all()
+    )]
+    db_hub.session.rollback()
+    if not account_ids:
+        return 0
+    sent = 0
+    with BoostyApiClient(current_app.config) as client:
+        # Bound failures in this latency-sensitive job; the next run retries.
+        client.timeout = min(client.timeout, 10)
+        client.retries = min(client.retries, 1)
+        for account_id in account_ids:
+            try:
+                account = BoostyAccount.query.filter_by(id=account_id).with_for_update().one()
+                if BoostyAccountLink.query.filter_by(account_id=account_id).first():
+                    db_hub.session.rollback()
+                    continue
+                token, raw_token = ensure_link_token(account, settings)
+                if not raw_token:
+                    db_hub.session.rollback()
+                    continue
+                db_hub.session.flush()
+                token_id = token.id
+                db_hub.session.commit()
+                sent += int(_send_link_token(
+                    BoostyAccount.query.get(account_id), BoostyLinkToken.query.get(token_id),
+                    raw_token, settings, client=client,
+                ))
+            except Exception:
+                db_hub.session.rollback()
+                logger.exception("Failed to deliver Boosty link code for account %s", account_id)
+    return sent
+
+
+def requeue_ignored_gifts():
+    operations = BoostyOperation.query.filter(
+        BoostyOperation.status == OPERATION_IGNORED,
+        BoostyOperation.description == "Boosty event (get_gift)",
+        BoostyOperation.ignored_reason == "Unsupported Boosty event type: get_gift",
+        BoostyOperation.points_transaction_id.is_(None),
+    ).all()
+    for operation in operations:
+        operation.operation_type = OPERATION_GIFT_RECEIVED
+        operation.status = OPERATION_NEW
+        operation.processed_at = None
+        operation.processing_started_at = None
+        operation.processing_attempts = 0
+        operation.last_error = None
+        operation.ignored_reason = None
+        payload = operation.raw_payload or {"createdAt": int(operation.source_created_at.timestamp())}
+        # Re-crediting an old gift must not revive a subscription that a
+        # newer subscriber snapshot has already marked inactive.
+        if not operation.account.subscription_status:
+            _apply_subscription_event(operation.account, payload, "get_gift")
+        record_history(operation, "Requeued", "Gift receipt support added")
+    return len(operations)
 
 
 def request_new_link_token(email, settings=None):
@@ -499,7 +589,6 @@ def request_new_link_token(email, settings=None):
 
 def process_operation(operation_id, force=False, allow_exhausted_attempts=False):
     settings = get_settings()
-    token_to_send = None
     account_id = None
     try:
         account_id = (
@@ -531,23 +620,12 @@ def process_operation(operation_id, force=False, allow_exhausted_attempts=False)
             if operation.status == OPERATION_PENDING_LINK and not settings.get("boosty_automatic_linking_enabled"):
                 db_hub.session.commit()
                 return operation
-            operation.processing_attempts += 1
             operation.status = OPERATION_PENDING_LINK
             operation.last_error = None
             record_history(operation, "UserNotLinked")
             record_history(operation, "PendingLink")
-            if settings.get("boosty_automatic_linking_enabled"):
-                token, raw_token = ensure_link_token(account, settings)
-                if raw_token:
-                    db_hub.session.flush()
-                    token_to_send = (token.id, raw_token)
-                    account_id = operation.account_id
             queue_event("boosty.donation.pending_link", operation_data(operation), operation.id)
             db_hub.session.commit()
-            if token_to_send:
-                token = BoostyLinkToken.query.get(token_to_send[0])
-                account = BoostyAccount.query.get(account_id)
-                _send_link_token(account, token, token_to_send[1], settings)
             return BoostyOperation.query.get(operation_id)
 
         if not force and not settings.get("boosty_automatic_opyx_enabled"):
@@ -600,6 +678,8 @@ def process_operation(operation_id, force=False, allow_exhausted_attempts=False)
         db_hub.session.commit()
 
         _dispatch_committed_points_notifications(points.id)
+        # Standard Points notifications can expunge the scoped session.
+        operation = BoostyOperation.query.get(operation_id)
 
         try:
             from .discord_roles import queue_account_role_sync
@@ -686,18 +766,15 @@ def _queue_tier_role_removals(account_id, discord_user_id):
     settings = get_settings()
     if not discord_user_id or not settings.get("boosty_discord_sync_enabled"):
         return
-    guild_id = str(settings.get("boosty_discord_guild_id") or "")
-    if not guild_id:
-        return
     from .discord_roles import queue_role_removal
     from .models import BoostyDiscordRoleMapping
-    role_ids = {
-        item[0] for item in
-        BoostyDiscordRoleMapping.query.with_entities(BoostyDiscordRoleMapping.role_id)
-        .filter_by(guild_id=guild_id)
-        .all()
-    }
-    for role_id in role_ids:
+    mappings = [(item.guild_id, item.role_id) for item in BoostyDiscordRoleMapping.query.all()]
+    from .donator_rules import donator_rules
+    mappings.extend(
+        (rule["guild_id"], rule["role_id"])
+        for rule in donator_rules(settings)
+    )
+    for guild_id, role_id in set(mappings):
         queue_role_removal(account_id, guild_id, role_id, discord_user_id)
 
 
@@ -731,10 +808,13 @@ def redeem_link_token(raw_token, forum_user):
     )
     db_hub.session.commit()
 
+    token_id = token.id
+    pending_ids = [operation.id for operation in pending]
     processed = 0
-    for operation in pending:
-        if process_operation(operation.id, allow_exhausted_attempts=True).status == OPERATION_PROCESSED:
+    for pending_id in pending_ids:
+        if process_operation(pending_id, allow_exhausted_attempts=True).status == OPERATION_PROCESSED:
             processed += 1
+    token = BoostyLinkToken.query.get(token_id)
     if processed:
         queue_event(
             "boosty.pending_donations.processed",
@@ -786,11 +866,15 @@ def manual_link(account, forum_user, administrator):
         {"boostyAccountId": account.external_id, "forumUserId": forum_user.id, "previousForumUserId": previous},
     )
     db_hub.session.commit()
+    account_id = account.id
+    pending_ids = [operation.id for operation in pending]
     # A manual link is not permission to bypass the automatic Opyx kill switch.
     processed = sum(
-        process_operation(operation.id, allow_exhausted_attempts=True).status == OPERATION_PROCESSED
-        for operation in pending
+        process_operation(pending_id, allow_exhausted_attempts=True).status == OPERATION_PROCESSED
+        for pending_id in pending_ids
     )
+    account = BoostyAccount.query.get(account_id)
+    link = BoostyAccountLink.query.filter_by(account_id=account_id).first()
     audit_admin_action(
         administrator,
         "Boosty account {} linked to forum user {} (previous: {})".format(account.external_id, forum_user.id, previous),

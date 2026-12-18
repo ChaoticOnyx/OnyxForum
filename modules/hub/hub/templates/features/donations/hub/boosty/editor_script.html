@@ -1,0 +1,90 @@
+<script>
+(function () {
+'use strict';
+const mode={{ editor_mode|tojson }}, rows={{ payload|tojson }};
+let revision={{ revision|tojson }}, pendingDeletion=false;
+const form=document.getElementById('boosty-page-editor'), message=document.getElementById('editor-message'), saveState=document.getElementById('save-state');
+const csrfInput=form.querySelector('[name=csrf_token]');
+const csrf=csrfInput?csrfInput.value:{{ csrf_token()|tojson }};
+const metadata={% if editor_mode=='discord' %}{{ metadata|tojson }}{% else %}{}{% endif %};
+const tiers={% if editor_mode=='discord' %}{{ tiers|tojson }}{% else %}[]{% endif %};
+const guildUrl={{ url_for('hub.boosty_discord_guild', guild_id='GUILD_ID')|tojson }};
+const deleteUrl={{ url_for('hub.boosty_discord_rule_delete', kind='RULE_KIND', rule_id=0)|tojson }};
+function escape(value) {const span=document.createElement('span');span.textContent=value==null?'':String(value);return span.innerHTML.replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+function notice(text,error) {message.textContent=text;message.classList.toggle('boosty-error',!!error);}
+function dirty() {saveState.textContent='Есть несохранённые изменения';}
+function icon(name,title) {return '<button type="button" class="btn btn-icon" title="'+title+'" aria-label="'+title+'" data-action="'+name+'"><i class="fa fa-'+(name==='delete'?'trash text-danger':'pencil text-primary')+'"></i></button>';}
+function bind(container,item) {container.querySelectorAll('[data-field]').forEach(function(input){const key=input.dataset.field;input.addEventListener('input',function(){item[key]=input.type==='checkbox'?input.checked:input.value;dirty();if(key==='title'){container.querySelector('[data-title]').textContent=item.title||'Новый уровень';}if(key==='role_id')refreshRoleName(container,item.role_id);});});}
+function checked(value){return value?' checked':'';}
+function tierField(item,key,title,extra) {return '<div class="form-group"><label>'+title+'<input class="form-control" data-field="'+key+'" value="'+escape(item[key])+'" '+(extra||'')+'></label></div>';}
+function renderTiers() {
+ const list=document.getElementById('tier-list');list.textContent='';
+ rows.forEach(function(item){const detail=document.createElement('details');detail.className='boosty-editor-row';detail.open=!!item._open;
+ detail.innerHTML='<summary><span class="boosty-row-title" data-title>'+escape(item.title||'Новый уровень')+'</span><span class="boosty-muted">'+escape(item.price_opyxes)+' опиксов / месяц</span><span class="boosty-row-actions">'+icon('edit','Изменить уровень')+icon('delete','Удалить уровень')+'</span></summary><div class="boosty-editor-body boosty-form">'+
+ tierField(item,'title','Название','required maxlength="255"')+tierField(item,'type','Код уровня для игры','required maxlength="32" pattern="[a-z][a-z0-9_-]*"')+
+ tierField(item,'price_opyxes','Стоимость в опиксах / месяц','type="number" min="1" max="2147483647" step="1" required')+tierField(item,'discord_role','ID роли уровня в основном Discord','inputmode="numeric" pattern="[0-9]*" maxlength="50"')+
+ '<div class="form-group boosty-wide"><label>URL изображения<input class="form-control" data-field="image" type="url" value="'+escape(item.image)+'" maxlength="2048"></label></div><div class="form-group boosty-wide"><label>Описание (Markdown)<textarea class="form-control" data-field="description" rows="5" maxlength="20000">'+escape(item.description)+'</textarea></label></div><label class="boosty-checkbox"><input data-field="enabled" type="checkbox"'+checked(item.enabled)+'> Доступен для новых подписок и продления</label></div>';
+ detail.addEventListener('toggle',()=>item._open=detail.open);
+ detail.querySelector('[data-action=edit]').addEventListener('click',function(event){event.preventDefault();detail.open=!detail.open;});
+ detail.querySelector('[data-action=delete]').addEventListener('click',function(event){event.preventDefault();if(!window.confirm('Удалить уровень из списка? Изменение будет применено после общего сохранения.'))return;rows.splice(rows.indexOf(item),1);dirty();renderTiers();});
+ bind(detail,item);list.appendChild(detail);
+ });
+ if(!rows.length)list.innerHTML='<p class="boosty-muted">Уровней нет. Добавьте первый уровень.</p>';
+}
+function refreshRoleName(container,roleId) {const group=container.closest('[data-guild]');const data=metadata[group.dataset.guild]||{};const name=(data.roles||{})[String(roleId)];container.querySelector('[data-role-name]').textContent=name||(roleId?'Роль не найдена':'Выберите роль');}
+function modeOptions(selected) {return [['Permanent','Навсегда после начисления'],['BalanceBased','Баланс или активная подписка']].map(([value,title])=>'<option value="'+value+'"'+(value===selected?' selected':'')+'>'+title+'</option>').join('');}
+function tierOptions(selected) {let html='<option value=""'+(!selected?' selected':'')+'>Выберите уровень из Boosty Tier</option>';if(String(selected).startsWith('legacy:'))html+='<option value="'+escape(selected)+'" selected>Уровень не связан — выберите из списка</option>';return html+tiers.map(([value,title])=>'<option value="'+escape(value)+'"'+(String(value)===String(selected)?' selected':'')+'>'+escape(title)+'</option>').join('');}
+async function removeRule(group,item,kind,button) {
+ if(pendingDeletion)return;
+ if(!item.id){group[kind==='donator'?'donator_rules':'mappings'].splice(group[kind==='donator'?'donator_rules':'mappings'].indexOf(item),1);dirty();renderGuilds();return;}
+ if(!window.confirm('Удалить сохранённое правило сейчас? Остальные правки останутся в черновике.'))return;
+ pendingDeletion=true;button.disabled=true;
+ try {
+  const url=deleteUrl.replace('RULE_KIND',kind).replace('/0/','/'+item.id+'/');
+  const response=await fetch(url,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRFToken':csrf},body:JSON.stringify({revision:revision})});
+  const result=await response.json();if(!response.ok)throw new Error(result.error||'Не удалось удалить правило');
+  revision=result.revision;
+  const list=group[kind==='donator'?'donator_rules':'mappings'];list.splice(list.indexOf(item),1);
+  notice('Правило удалено. Остальные несохранённые правки сохранены в черновике.');renderGuilds();
+ }catch(error){notice(error.message,true);button.disabled=false;}finally{pendingDeletion=false;}
+}
+function ruleTable(group,kind) {
+ const isDonor=kind==='donator', collection=isDonor?group.donator_rules:group.mappings;
+ const wrapper=document.createElement('div');wrapper.className='boosty-table-wrap';
+ wrapper.innerHTML='<table class="table boosty-rule-table"><thead><tr><th>Название роли</th><th>ID роли</th><th>'+(isDonor?'Когда выдавать роль':'Уровень форумной подписки')+'</th><th>Включено</th><th></th></tr></thead><tbody></tbody></table>';
+ const body=wrapper.querySelector('tbody');
+ collection.forEach(function(item){const row=document.createElement('tr');row.innerHTML='<td data-role-name></td><td><input class="form-control boosty-role-id" aria-label="ID роли" data-field="role_id" value="'+escape(item.role_id)+'" inputmode="numeric" pattern="[0-9]+" maxlength="64" list="roles-'+escape(group.guild_id)+'" required></td><td><select class="form-control boosty-role-mode" aria-label="'+(isDonor?'Когда выдавать роль':'Уровень подписки')+'" data-field="'+(isDonor?'mode':'tier_id')+'" required>'+(isDonor?modeOptions(item.mode):tierOptions(item.tier_id))+'</select></td><td><input type="checkbox" aria-label="Включено" data-field="enabled"'+checked(item.enabled)+'></td><td>'+icon('delete','Удалить правило')+'</td>';
+ bind(row,item);row.querySelector('[data-action=delete]').addEventListener('click',()=>removeRule(group,item,kind,row.querySelector('[data-action=delete]')));body.appendChild(row);
+ });
+ if(!collection.length)body.innerHTML='<tr><td colspan="5" class="boosty-muted">Правила не добавлены</td></tr>';
+ return wrapper;
+}
+function renderGuilds() {
+ const list=document.getElementById('guild-list');list.textContent='';
+ rows.forEach(function(group){const detail=document.createElement('details');detail.className='boosty-editor-row';detail.dataset.guild=group.guild_id;detail.open=!!group._open;
+ const data=metadata[group.guild_id]||{};
+ detail.innerHTML='<summary><span class="boosty-row-title" data-guild-name>'+escape(data.name||('Сервер '+group.guild_id))+'</span><span class="boosty-muted">'+escape(group.guild_id)+'</span><button type="button" class="btn btn-default btn-sm" data-add="donator"><i class="fa fa-plus"></i> Добавить правило</button></summary><div class="boosty-editor-body"><h4>Роль донатера</h4><p class="help-block">BalanceBased сохраняет роль при положительном балансе или активной форумной подписке.</p></div>';
+ detail.addEventListener('toggle',()=>group._open=detail.open);
+ const body=detail.querySelector('.boosty-editor-body');
+ body.appendChild(ruleTable(group,'donator'));
+ const header=document.createElement('div');header.className='boosty-toolbar';header.innerHTML='<h4>Роли уровней подписки</h4><button type="button" class="btn btn-default btn-sm" data-add="mapping"><i class="fa fa-plus"></i> Добавить соответствие</button>';body.appendChild(header);body.appendChild(ruleTable(group,'mapping'));
+ const dataList=document.createElement('datalist');dataList.id='roles-'+group.guild_id;
+ Object.entries(data.roles||{}).forEach(([id,name])=>{const option=document.createElement('option');option.value=id;option.label=name;dataList.appendChild(option);});body.appendChild(dataList);
+ detail.querySelectorAll('[data-add]').forEach(button=>button.addEventListener('click',function(event){event.preventDefault();group._open=true;if(button.dataset.add==='donator')group.donator_rules.push({id:null,role_id:'',mode:'BalanceBased',enabled:true});else group.mappings.push({id:null,role_id:'',tier_id:tiers.length?tiers[0][0]:'',enabled:true});dirty();renderGuilds();}));
+ list.appendChild(detail);detail.querySelectorAll('tbody tr').forEach(row=>{const input=row.querySelector('[data-field=role_id]');if(input)refreshRoleName(row,input.value);});
+ });
+ if(!rows.length)list.innerHTML='<p class="boosty-muted">Серверов нет. Добавьте сервер по его ID.</p>';
+}
+async function fetchMetadata(guildId) {
+ try {const response=await fetch(guildUrl.replace('GUILD_ID',guildId),{credentials:'same-origin'});if(!response.ok)throw new Error();const data=await response.json();metadata[guildId]=data;if(data.error)notice(data.error,true);
+ const group=document.querySelector('[data-guild="'+guildId+'"]');if(group){group.querySelector('[data-guild-name]').textContent=data.name||('Сервер '+guildId);group.querySelectorAll('tbody tr').forEach(row=>{const input=row.querySelector('[data-field=role_id]');if(input)refreshRoleName(row,input.value);});const list=group.querySelector('datalist');list.textContent='';Object.entries(data.roles||{}).forEach(([id,name])=>{const option=document.createElement('option');option.value=id;option.label=name;list.appendChild(option);});}}catch(error){notice('Не удалось получить данные Discord. ID и правила можно сохранить.',true);}
+}
+form.addEventListener('invalid',function(event){const details=event.target.closest('details');if(details)details.open=true;},true);
+form.addEventListener('submit',function(event){if(pendingDeletion){event.preventDefault();notice('Дождитесь завершения удаления правила.',true);return;}form.querySelector('[name=payload]').value=JSON.stringify({rows:rows,revision:revision});});
+if(mode==='tiers') {
+ document.getElementById('add-tier').addEventListener('click',function(){rows.push({id:null,type:'tier_'+Math.random().toString(36).slice(2,10),title:'',description:'',image:'',price_opyxes:1,discord_role:'',enabled:true,_open:true});dirty();renderTiers();});renderTiers();
+} else {
+ document.getElementById('add-guild').addEventListener('click',function(){const input=document.getElementById('new-guild-id'), id=input.value.trim();if(!/^\d{1,64}$/.test(id)){notice('Укажите числовой ID сервера Discord.',true);input.focus();return;}if(rows.some(group=>group.guild_id===id)){notice('Этот сервер уже есть в списке.',true);return;}rows.push({guild_id:id,donator_rules:[],mappings:[],_open:true});input.value='';dirty();renderGuilds();fetchMetadata(id);});renderGuilds();rows.forEach(group=>{if(!Object.keys((metadata[group.guild_id]||{}).roles||{}).length)fetchMetadata(group.guild_id);});
+}
+})();
+</script>

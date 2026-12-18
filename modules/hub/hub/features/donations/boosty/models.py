@@ -1,5 +1,5 @@
-from sqlalchemy import Column, ForeignKey, Index, UniqueConstraint, text
-from sqlalchemy.orm import relationship
+from sqlalchemy import Column, ForeignKey, Index, UniqueConstraint, text, FetchedValue
+from sqlalchemy.orm import relationship, deferred
 
 from flaskbb.extensions import db_hub
 from flaskbb.utils.database import UTCDateTime
@@ -119,6 +119,7 @@ class BoostyDiscordRoleMapping(db_hub.Model):
     guild_id = Column(db_hub.String(64), nullable=False)
     tier_id = Column(db_hub.String(64), nullable=False)
     tier_name = Column(db_hub.String(255), nullable=True)
+    donation_tier_id = deferred(Column(db_hub.Integer, ForeignKey("donation_tiers.id", ondelete="RESTRICT"), nullable=True, index=True, server_default=FetchedValue()))
     role_id = Column(db_hub.String(64), nullable=False)
     enabled = Column(db_hub.Boolean, nullable=False, default=True, server_default=text("1"))
     created_at = Column(UTCDateTime(timezone=True), nullable=False, default=time_utcnow)
@@ -155,7 +156,8 @@ class BoostyDiscordAction(db_hub.Model):
 
     id = Column(db_hub.Integer, primary_key=True)
     operation_id = Column(db_hub.Integer, ForeignKey("boosty_operations.id", ondelete="SET NULL"), nullable=True, index=True)
-    account_id = Column(db_hub.Integer, ForeignKey("boosty_accounts.id", ondelete="CASCADE"), nullable=False, index=True)
+    account_id = Column(db_hub.Integer, ForeignKey("boosty_accounts.id", ondelete="CASCADE"), nullable=True, index=True)
+    player_id = deferred(Column(db_hub.Integer, ForeignKey("players.id", ondelete="SET NULL"), nullable=True, server_default=FetchedValue()))
     guild_id = Column(db_hub.String(64), nullable=False)
     discord_user_id = Column(db_hub.String(64), nullable=True)
     role_id = Column(db_hub.String(64), nullable=True)
@@ -273,3 +275,23 @@ class BoostyCorrection(db_hub.Model):
 
     operation = relationship("BoostyOperation", lazy="joined")
     points_transaction = relationship("PointsTransaction", lazy="joined")
+
+
+class BoostyDonatorRoleRule(db_hub.Model):
+    __bind_key__ = "hub"
+    __tablename__ = "boosty_donator_role_rules"
+    id = Column(db_hub.Integer, primary_key=True)
+    guild_id = Column(db_hub.String(64), nullable=False, index=True)
+    role_id = Column(db_hub.String(64), nullable=False)
+    mode = Column(db_hub.String(32), nullable=False, default="Permanent")
+    enabled = Column(db_hub.Boolean, nullable=False, default=True, server_default=text("1"))
+    __table_args__ = (UniqueConstraint("guild_id", "role_id", name="uq_boosty_donator_guild_role"),)
+
+    def as_dict(self):
+        return {key: getattr(self, key) for key in ("id", "guild_id", "role_id", "mode", "enabled")}
+
+
+class BoostyDiscordGuild(db_hub.Model):
+    __bind_key__ = "hub"
+    __tablename__ = "boosty_discord_guilds"
+    guild_id = Column(db_hub.String(64), primary_key=True)
