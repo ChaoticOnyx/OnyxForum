@@ -3,10 +3,11 @@ import hashlib
 import json
 import logging
 import secrets
+import time
 from decimal import Decimal
 
 from flask import current_app
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 
 from flaskbb.extensions import db, db_hub
@@ -19,7 +20,7 @@ from ..actions import (
     dispatch_points_transaction_notifications,
 )
 
-from .api import BoostyApiClient, event_external_id
+from .api import BoostyApiClient, BoostyApiError, BoostyDialogIndex, BoostyOAuthError, event_external_id
 from .constants import (
     EVENT_OPERATION_TYPES,
     OPERATION_ERROR,
@@ -356,31 +357,42 @@ def requeue_ignored_subscription_upgrades():
     )
 
 
+def _latest_link_token(query):
+    return (
+        query.enable_eagerloads(False)
+        .order_by(BoostyLinkToken.created_at.desc(), BoostyLinkToken.id.desc())
+        .with_for_update()
+        .first()
+    )
+
+
+def _link_retry_seconds():
+    return max(int(current_app.config.get("BOOSTY_LINK_MESSAGE_RETRY_SECONDS", 60)), 15)
+
+
+def _resend_cooldown_seconds():
+    return max(int(current_app.config.get("BOOSTY_LINK_TOKEN_RESEND_COOLDOWN_SECONDS", 300)), 0)
+
+
 def ensure_link_token(account, settings=None, allow_reissue=False):
+    """Return an existing token or issue a new code under the caller's account lock."""
     settings = settings or get_settings()
     now = time_utcnow()
-    unused = (
-        BoostyLinkToken.query
-        .filter_by(account_id=account.id, used_at=None)
-        .order_by(BoostyLinkToken.created_at.desc())
-        .with_for_update()
-        .all()
-    )
+    unused = BoostyLinkToken.query.filter_by(account_id=account.id, used_at=None)
     if not allow_reissue:
-        # The raw value cannot be recovered from the hash. Returning the latest
-        # token without creating a replacement guarantees that polling sends
-        # only the first automatic link message, even after it expires.
-        delivered = next((item for item in unused if item.message_sent_at), None)
-        if delivered:
+        # A previously delivered code suppresses automatic sends even after expiration.
+        delivered = _latest_link_token(unused.filter(BoostyLinkToken.message_sent_at.isnot(None)))
+        if delivered is not None:
             return delivered, None
-        cooldown = max(int(current_app.config.get("BOOSTY_LINK_MESSAGE_RETRY_SECONDS", 60)), 15)
-        if unused and unused[0].created_at > now - datetime.timedelta(seconds=cooldown):
-            return unused[0], None
-        # A failed or interrupted delivery must not suppress future attempts.
+        recent = _latest_link_token(unused.filter(
+            BoostyLinkToken.created_at > now - datetime.timedelta(seconds=_link_retry_seconds()),
+        ))
+        if recent is not None:
+            return recent, None
 
-    for item in unused:
-        if item.expires_at > now:
-            item.expires_at = now
+    unused.filter(BoostyLinkToken.expires_at > now).update(
+        {BoostyLinkToken.expires_at: now}, synchronize_session=False,
+    )
 
     raw_token = secrets.token_urlsafe(24)
     digest = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
@@ -395,37 +407,96 @@ def ensure_link_token(account, settings=None, allow_reissue=False):
     return token, raw_token
 
 
+def cleanup_unsent_link_tokens(*, all_unsent=False, batch_size=2000, max_batches=10):
+    """Commit each batch so routine cleanup and the initial purge release locks promptly."""
+    candidates = BoostyLinkToken.query.filter_by(used_at=None, message_sent_at=None)
+    if not all_unsent:
+        # Allow in-flight deliveries and both resend cooldowns to finish first.
+        age = max(3600, _resend_cooldown_seconds(), _link_retry_seconds())
+        candidates = candidates.filter(BoostyLinkToken.expires_at <= time_utcnow() - datetime.timedelta(seconds=age))
+    deleted = 0
+    batches = 0
+    while max_batches is None or batches < max_batches:
+        ids = [row[0] for row in candidates.with_entities(BoostyLinkToken.id)
+               .order_by(BoostyLinkToken.expires_at, BoostyLinkToken.id).limit(batch_size).all()]
+        if not ids:
+            db_hub.session.rollback()
+            break
+        deleted += candidates.filter(BoostyLinkToken.id.in_(ids)).delete(synchronize_session=False)
+        db_hub.session.commit()
+        batches += 1
+    return deleted
+
+
+def _find_account_dialog(client, external_id):
+    return client.find_dialog_id(external_id, int(current_app.config.get("BOOSTY_DIALOG_SEARCH_MAX_PAGES", 20)))
+
+
+def _next_link_message_attempt():
+    seconds = max(int(current_app.config.get("BOOSTY_LINK_MESSAGE_FAILURE_RETRY_SECONDS", 900)), _link_retry_seconds())
+    return time_utcnow() + datetime.timedelta(seconds=seconds)
+
+
+def _link_job_dialog_index():
+    index = current_app.extensions.get("boosty_dialog_index")
+    now = time.monotonic()
+    if index is not None:
+        expires_at = index.started_at + 900 if index.completed_at is None else index.completed_at + 300
+        if now < expires_at:
+            return index
+    index = BoostyDialogIndex()
+    current_app.extensions["boosty_dialog_index"] = index
+    return index
+
+
+def _deliver_account_message(client, account, message):
+    cached_id = account.dialog_id
+    account.dialog_id = cached_id or _find_account_dialog(client, account.external_id)
+    if not account.dialog_id:
+        raise BoostyApiError("Boosty dialog for account {} was not found".format(account.external_id))
+    try:
+        client.send_dialog_message(account.dialog_id, message)
+    except BoostyApiError as exc:
+        if isinstance(exc, BoostyOAuthError) or not cached_id or exc.status_code not in (403, 404):
+            raise
+        # Send again only if Boosty's dialog list maps this user to a different ID.
+        replacement_id = _find_account_dialog(client, account.external_id)
+        if not replacement_id or replacement_id == cached_id:
+            raise
+        account.dialog_id = replacement_id
+        client.send_dialog_message(replacement_id, message)
+
+
 def _send_account_message(account_id, message, token_id=None, client=None):
     account = BoostyAccount.query.get(account_id)
     token = BoostyLinkToken.query.get(token_id) if token_id else None
     try:
-        def send(client):
-            if not account.dialog_id:
-                account.dialog_id = client.find_dialog_id(
-                    account.external_id,
-                    int(current_app.config.get("BOOSTY_DIALOG_SEARCH_MAX_PAGES", 20)),
-                )
-            if not account.dialog_id:
-                raise RuntimeError("Boosty dialog for account {} was not found".format(account.external_id))
-            client.send_dialog_message(account.dialog_id, message)
         if client is None:
             with BoostyApiClient(current_app.config) as owned_client:
-                send(owned_client)
+                _deliver_account_message(owned_client, account, message)
         else:
-            send(client)
+            _deliver_account_message(client, account, message)
         if token:
             token.message_sent_at = time_utcnow()
             token.send_error = None
+            account.link_message_retry_at = None
         db_hub.session.commit()
         return True
     except Exception as exc:
         db_hub.session.rollback()
-        if token:
-            token = BoostyLinkToken.query.get(token_id)
+        token = BoostyLinkToken.query.get(token_id) if token_id else None
+        if token is not None:
             token.send_error = str(exc)
             token.expires_at = time_utcnow()
+            if not isinstance(exc, BoostyOAuthError):
+                token.account.link_message_retry_at = _next_link_message_attempt()
             db_hub.session.commit()
-        logger.exception("Failed to send Boosty message to account %s", account_id)
+        if client is not None and isinstance(exc, BoostyOAuthError):
+            raise
+        if isinstance(exc, BoostyApiError):
+            logger.warning("Failed to send Boosty message to account %s: %s", account_id, exc)
+        else:
+            logger.exception("Failed to send Boosty message to account %s", account_id)
         return False
 
 
@@ -445,17 +516,19 @@ def _send_link_token(account, token, raw_token, settings, client=None):
     if link_url and link_url not in message:
         message = "{}\nСтраница привязки: {}".format(message.rstrip(), link_url)
     sent = _send_account_message(account.id, message, token.id, client=client)
+    _record_link_message_result(account.id, None if sent else token.send_error)
+    return sent
+
+
+def _record_link_message_result(account_id, error):
     operations = (
         BoostyOperation.query
-        .filter_by(account_id=account.id, status=OPERATION_PENDING_LINK)
+        .filter_by(account_id=account_id, status=OPERATION_PENDING_LINK)
         .all()
     )
     for operation in operations:
-        record_history(operation, "LinkMessageSent" if sent else "LinkMessageError", None if sent else token.send_error)
-    if operations:
-        db_hub.session.commit()
-    return sent
-
+        record_history(operation, "LinkMessageSent" if error is None else "LinkMessageError", error)
+    db_hub.session.commit()
 
 
 def send_pending_link_tokens(limit=25):
@@ -464,38 +537,53 @@ def send_pending_link_tokens(limit=25):
     if not settings.get("boosty_integration_enabled") or not settings.get("boosty_automatic_linking_enabled"):
         return 0
     now = time_utcnow()
-    cooldown = max(int(current_app.config.get("BOOSTY_LINK_MESSAGE_RETRY_SECONDS", 60)), 15)
-    delivered = BoostyLinkToken.query.with_entities(BoostyLinkToken.account_id).filter(
-        BoostyLinkToken.message_sent_at.isnot(None), BoostyLinkToken.used_at.is_(None),
-    )
-    recent = BoostyLinkToken.query.with_entities(BoostyLinkToken.account_id).filter(
-        BoostyLinkToken.created_at > now - datetime.timedelta(seconds=cooldown),
-    )
+    tokens = BoostyLinkToken.query.filter(BoostyLinkToken.account_id == BoostyAccount.id)
+    delivered = tokens.filter(BoostyLinkToken.message_sent_at.isnot(None), BoostyLinkToken.used_at.is_(None))
+    recent = tokens.filter(BoostyLinkToken.created_at > now - datetime.timedelta(seconds=_link_retry_seconds()))
     pending = BoostyOperation.query.with_entities(BoostyOperation.account_id).filter_by(status=OPERATION_PENDING_LINK)
-    account_ids = [row[0] for row in (
-        BoostyAccount.query.with_entities(BoostyAccount.id).outerjoin(BoostyAccountLink)
+    accounts = (
+        BoostyAccount.query.with_entities(BoostyAccount.id, BoostyAccount.external_id, BoostyAccount.dialog_id)
+        .outerjoin(BoostyAccountLink)
         .filter(BoostyAccountLink.id.is_(None), BoostyAccount.id.in_(pending))
-        .filter(~BoostyAccount.id.in_(delivered), ~BoostyAccount.id.in_(recent))
+        .filter(~delivered.exists(), ~recent.exists())
+        .filter(or_(BoostyAccount.link_message_retry_at.is_(None), BoostyAccount.link_message_retry_at <= now))
         .order_by(BoostyAccount.last_seen_at.desc()).limit(limit).all()
-    )]
+    )
     db_hub.session.rollback()
-    if not account_ids:
+    if not accounts:
         return 0
     sent = 0
-    with BoostyApiClient(current_app.config) as client:
+    dialog_index = _link_job_dialog_index()
+    with BoostyApiClient(current_app.config, dialog_index) as client:
         # Bound failures in this latency-sensitive job; the next run retries.
         client.timeout = min(client.timeout, 10)
         client.retries = min(client.retries, 1)
-        for account_id in account_ids:
+        client.ensure_authenticated()
+        for account_id, external_id, cached_dialog_id in accounts:
             try:
+                dialog_id = cached_dialog_id or _find_account_dialog(client, external_id)
+                if not dialog_id:
+                    if dialog_index.completed_at is None:
+                        # The next batch continues scanning from the saved cursor.
+                        BoostyAccount.query.filter_by(id=account_id).update({
+                            BoostyAccount.link_message_retry_at: time_utcnow() + datetime.timedelta(seconds=_link_retry_seconds()),
+                        }, synchronize_session=False)
+                        db_hub.session.commit()
+                        continue
+                    raise BoostyApiError("Boosty dialog for account {} was not found".format(external_id))
                 account = BoostyAccount.query.filter_by(id=account_id).with_for_update().one()
-                if BoostyAccountLink.query.filter_by(account_id=account_id).first():
+                if (
+                    BoostyAccountLink.query.filter_by(account_id=account_id).first() or
+                    (account.link_message_retry_at and account.link_message_retry_at > time_utcnow())
+                ):
                     db_hub.session.rollback()
                     continue
                 token, raw_token = ensure_link_token(account, settings)
                 if not raw_token:
                     db_hub.session.rollback()
                     continue
+                if not account.dialog_id:
+                    account.dialog_id = dialog_id
                 db_hub.session.flush()
                 token_id = token.id
                 db_hub.session.commit()
@@ -503,6 +591,15 @@ def send_pending_link_tokens(limit=25):
                     BoostyAccount.query.get(account_id), BoostyLinkToken.query.get(token_id),
                     raw_token, settings, client=client,
                 ))
+            except BoostyOAuthError:
+                db_hub.session.rollback()
+                raise
+            except BoostyApiError as exc:
+                db_hub.session.rollback()
+                account = BoostyAccount.query.get(account_id)
+                account.link_message_retry_at = _next_link_message_attempt()
+                _record_link_message_result(account_id, str(exc))
+                logger.warning("Failed to find Boosty dialog for account %s: %s", account_id, exc)
             except Exception:
                 db_hub.session.rollback()
                 logger.exception("Failed to deliver Boosty link code for account %s", account_id)
@@ -560,14 +657,8 @@ def request_new_link_token(email, settings=None):
         return "accepted"
 
     now = time_utcnow()
-    latest = (
-        BoostyLinkToken.query
-        .filter_by(account_id=account.id, used_at=None)
-        .order_by(BoostyLinkToken.created_at.desc())
-        .with_for_update()
-        .first()
-    )
-    cooldown = max(int(current_app.config.get("BOOSTY_LINK_TOKEN_RESEND_COOLDOWN_SECONDS", 300)), 0)
+    latest = _latest_link_token(BoostyLinkToken.query.filter_by(account_id=account.id, used_at=None))
+    cooldown = _resend_cooldown_seconds()
     if (
         latest is not None
         and latest.send_error is None

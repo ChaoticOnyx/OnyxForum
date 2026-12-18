@@ -148,6 +148,8 @@ class BoostyWorkflowTests(unittest.TestCase):
                 return self
             def __exit__(self, *args):
                 pass
+            def ensure_authenticated(self):
+                pass
             def find_dialog_id(self, user_id, *args):
                 return str(user_id)
             def send_dialog_message(self, dialog_id, message):
@@ -430,6 +432,87 @@ class BoostyWorkflowTests(unittest.TestCase):
         self.session.commit()
         self.assertEqual(self.service.send_pending_link_tokens(), 0)
         self.assertEqual(len(self.sent), 1)
+
+    def test_existing_delivered_code_is_found_behind_newer_unsent_codes(self):
+        account = self.models.BoostyAccount(external_id="123")
+        self.session.add(account)
+        self.session.flush()
+        delivered, _ = self.service.ensure_link_token(account)
+        earlier = now() - datetime.timedelta(days=1)
+        delivered.created_at = delivered.expires_at = delivered.message_sent_at = earlier
+        self.session.flush()
+        newer, _ = self.service.ensure_link_token(account, allow_reissue=True)
+        self.session.commit()
+        token, raw = self.service.ensure_link_token(account)
+        self.assertEqual(token.id, delivered.id)
+        self.assertIsNone(raw)
+        self.assertGreater(newer.expires_at, now())
+        self.assertEqual(self.models.BoostyLinkToken.query.count(), 2)
+
+    def test_reissue_expires_active_unused_codes_with_one_update(self):
+        account = self.models.BoostyAccount(external_id="123")
+        self.session.add(account)
+        self.session.flush()
+        table = self.models.BoostyLinkToken
+        future = now() + datetime.timedelta(hours=1)
+        self.session.add_all([
+            table(account=account, token_hash="old-{}".format(i), token_hint="old", expires_at=future)
+            for i in range(10)
+        ])
+        self.session.commit()
+        statements = []
+
+        def capture(conn, cursor, statement, params, context, executemany):
+            statements.append(statement)
+
+        sa.event.listen(self.engine, "before_cursor_execute", capture)
+        replacement, raw = self.service.ensure_link_token(account, allow_reissue=True)
+        sa.event.remove(self.engine, "before_cursor_execute", capture)
+        self.assertTrue(raw)
+        self.assertEqual(len([s for s in statements if s.startswith("UPDATE boosty_link_tokens")]), 1)
+        self.assertFalse(any(s.startswith("SELECT") and "boosty_link_tokens" in s for s in statements))
+        self.session.commit()
+        self.assertEqual(table.query.filter(table.expires_at > now()).one().id, replacement.id)
+
+    def test_cleanup_keeps_sent_used_and_in_flight_tokens(self):
+        account = self.models.BoostyAccount(external_id="123")
+        table = self.models.BoostyLinkToken
+        old = now() - datetime.timedelta(days=1)
+        self.session.add_all([
+            table(account=account, token_hash="expired", token_hint="old", expires_at=old),
+            table(account=account, token_hash="expired2", token_hint="old", expires_at=old),
+            table(account=account, token_hash="used", token_hint="old", expires_at=old, used_at=old),
+            table(account=account, token_hash="sent", token_hint="old", expires_at=old, message_sent_at=old),
+            table(account=account, token_hash="in-flight", token_hint="new", expires_at=now() + datetime.timedelta(minutes=5)),
+        ])
+        self.session.commit()
+        self.assertEqual(self.service.cleanup_unsent_link_tokens(batch_size=1, max_batches=1), 1)
+        self.assertEqual(self.service.cleanup_unsent_link_tokens(batch_size=1), 1)
+        self.assertEqual({row.token_hash for row in table.query.all()}, {"used", "sent", "in-flight"})
+        self.assertEqual(self.service.cleanup_unsent_link_tokens(all_unsent=True, max_batches=None), 1)
+        self.assertEqual({row.token_hash for row in table.query.all()}, {"used", "sent"})
+
+    def test_missing_dialog_backs_off_without_issuing_a_token(self):
+        operation, _ = self.service.ingest_event(self.event())
+        self.session.commit()
+        index = self.service._link_job_dialog_index()
+        index.completed_at = self.api.time.monotonic()
+        with patch.object(self.service.BoostyApiClient, "find_dialog_id", return_value=None) as lookup:
+            self.assertEqual(self.service.send_pending_link_tokens(), 0)
+            self.assertEqual(self.service.send_pending_link_tokens(), 0)
+            lookup.assert_called_once()
+        self.assertEqual(self.models.BoostyLinkToken.query.count(), 0)
+        self.assertGreater(operation.account.link_message_retry_at, now())
+
+    def test_oauth_failure_stops_delivery_before_issuing_tokens(self):
+        self.service.ingest_event(self.event(user=1))
+        self.service.ingest_event(self.event(user=2))
+        self.session.commit()
+        with patch.object(self.service.BoostyApiClient, "ensure_authenticated", side_effect=self.api.BoostyOAuthError("invalid_grant")) as auth:
+            with self.assertRaises(self.api.BoostyOAuthError):
+                self.service.send_pending_link_tokens()
+            auth.assert_called_once()
+        self.assertEqual(self.models.BoostyLinkToken.query.count(), 0)
 
     def test_ignored_gift_recovery_is_idempotent(self):
         account = self.models.BoostyAccount(external_id="123")

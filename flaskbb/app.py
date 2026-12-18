@@ -74,7 +74,7 @@ from .index import blueprint as index_blueprint
 logger = logging.getLogger(__name__)
 
 
-def create_app(config=None, instance_path=None):
+def create_app(config=None, instance_path=None, *, enable_scheduler=False):
     """Creates the app.
 
     :param instance_path: An alternative instance path for the application.
@@ -87,6 +87,7 @@ def create_app(config=None, instance_path=None):
                    For example, if the config is specified via an file
                    and a ENVVAR, it will load the config via the file and
                    later overwrite it from the ENVVAR.
+    :param enable_scheduler: Initialize the scheduler for the Celery worker.
     """
 
     app = Flask(
@@ -109,6 +110,8 @@ def create_app(config=None, instance_path=None):
         configure_errorhandlers(app)
         configure_migrations(app)
         configure_translations(app)
+        if enable_scheduler:
+            scheduler.init_app(app)
 
     app.pluggy.hook.flaskbb_additional_setup(app=app, pluggy=app.pluggy)
 
@@ -176,8 +179,6 @@ def configure_app(app, config):
 
     app.pluggy = FlaskBBPluginManager("flaskbb")
 
-    app.config["SCHEDULER_API_ENABLED"] = True
-
 
 def configure_celery_app(app, celery):
     """Configures the celery app."""
@@ -213,13 +214,6 @@ def configure_extensions(app):
     db_openkeep.init_app(app)
     db.init_app(app)
     migrate.init_app(app)
-
-    #APScheduler
-    if scheduler.state == 0 :
-        scheduler.init_app(app)
-        scheduler.start()
-
-    scheduler.scheduler.print_jobs()
 
     # Flask-Alembic
     alembic.init_app(app, command_name="db")

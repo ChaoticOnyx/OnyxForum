@@ -3,9 +3,11 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import Mock
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -246,6 +248,58 @@ class BoostySafetyBoundaryTest(unittest.TestCase):
         self.assertIsNone(client.find_dialog_id(999))
         self.assertEqual(len(calls), 2)
         client.close()
+
+    def test_dialog_page_budget_resumes_on_the_next_client(self):
+        config = {"BOOSTY_API_BASE_URL": "https://unused.test", "BOOSTY_BLOG_NAME": "test"}
+        index = api.BoostyDialogIndex()
+        with api.BoostyApiClient(config, index) as client:
+            client.request = Mock(return_value={
+                "data": [{"id": 1234, "chatmate": {"id": 1}}], "extra": {"offset": 100, "total": 200},
+            })
+            self.assertIsNone(client.find_dialog_id(2, max_pages=1))
+            self.assertIsNone(client.find_dialog_id(3, max_pages=1))
+            self.assertEqual(client.find_dialog_id(1, max_pages=1), "1234")
+            self.assertEqual(client.request.call_count, 1)
+        with api.BoostyApiClient(config, index) as client:
+            client.request = Mock(return_value={
+                "data": [{"id": 5678, "chatmate": {"id": 2}}], "extra": {"offset": 200, "total": 200},
+            })
+            self.assertEqual(client.find_dialog_id(2, max_pages=1), "5678")
+            self.assertIsNone(client.find_dialog_id(3, max_pages=1))
+            client.request.assert_called_once_with("GET", "/v1/dialog/", params={"offset": 100})
+            self.assertIsNotNone(index.completed_at)
+
+    def test_refresh_reuses_token_rotated_by_another_client(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "boosty_auth.json"
+            config = {
+                "BOOSTY_API_BASE_URL": "https://unused.test", "BOOSTY_BLOG_NAME": "test",
+                "BOOSTY_AUTH_STATE_PATH": str(state),
+                "BOOSTY_ACCESS_TOKEN": "old", "BOOSTY_REFRESH_TOKEN": "old-refresh", "BOOSTY_TOKEN_EXPIRES_AT": 1,
+            }
+            with api.BoostyApiClient(config) as first, api.BoostyApiClient(config) as second:
+                first.session.post = Mock(return_value=Mock(
+                    status_code=200, text='{"access_token":"new","refresh_token":"new-refresh"}',
+                ))
+                second.session.post = Mock()
+                first.ensure_authenticated()
+                second.ensure_authenticated()
+                first.session.post.assert_called_once()
+                second.session.post.assert_not_called()
+                self.assertEqual(second.auth["refresh_token"], "new-refresh")
+                self.assertEqual(second.auth["expires_at"], 0)
+
+    def test_forbidden_message_checks_dialog_write_permission(self):
+        config = {"BOOSTY_API_BASE_URL": "https://unused.test", "BOOSTY_BLOG_NAME": "test"}
+        with api.BoostyApiClient(config) as client:
+            client.request = Mock(side_effect=[
+                api.BoostyApiError("Boosty HTTP 403", 403), {"relation": {"canWrite": False}},
+            ])
+            with self.assertRaisesRegex(api.BoostyApiError, r"403.*canWrite=false"):
+                client.send_dialog_message("1234", "example")
+            self.assertEqual([call.args[:2] for call in client.request.call_args_list], [
+                ("POST", "/v1/dialog/1234/message"), ("GET", "/v1/dialog/1234"),
+            ])
 
     def test_subscription_upgrade_is_a_points_and_subscription_event(self):
         self.assertEqual(

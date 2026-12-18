@@ -15,6 +15,7 @@ class BoostyAccount(db_hub.Model):
     name = Column(db_hub.String(255), nullable=True)
     email = Column(db_hub.String(255), nullable=True)
     dialog_id = Column(db_hub.String(64), nullable=True)
+    link_message_retry_at = Column(UTCDateTime(timezone=True), nullable=True)
     tier_id = Column(db_hub.String(64), nullable=True)
     tier_name = Column(db_hub.String(255), nullable=True)
     subscription_status = Column(db_hub.String(32), nullable=True)
@@ -57,6 +58,12 @@ class BoostyLinkToken(db_hub.Model):
     send_error = Column(db_hub.Text, nullable=True)
 
     account = relationship("BoostyAccount", lazy="joined")
+
+    __table_args__ = (
+        Index("ix_boosty_link_tokens_account_created", "account_id", "created_at", "id"),
+        Index("ix_boosty_link_tokens_account_delivery", "account_id", "used_at", "message_sent_at"),
+        Index("ix_boosty_link_tokens_cleanup", "used_at", "message_sent_at", "expires_at", "id"),
+    )
 
 
 class BoostyOperation(db_hub.Model):

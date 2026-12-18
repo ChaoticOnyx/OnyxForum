@@ -2,14 +2,22 @@ import json
 import hashlib
 import logging
 import os
+import tempfile
+import threading
 import time
 from decimal import Decimal
 from pathlib import Path
 
 import requests
 
+try:
+    import fcntl
+except ImportError:  # Production runs on Linux.
+    fcntl = None
+
 
 logger = logging.getLogger("donations.boosty.api")
+_oauth_lock = threading.Lock()
 
 
 def event_external_id(payload):
@@ -37,7 +45,7 @@ def next_page_offset(current_offset, item_count, extra, requested_limit):
         return None
 
     next_offset = extra.get("offset")
-    if next_offset not in (None, current_offset, str(current_offset)):
+    if next_offset not in (None, "", current_offset, str(current_offset)):
         try:
             total = int(extra.get("total"))
             if total > 0 and int(next_offset) >= total:
@@ -57,7 +65,7 @@ def next_page_offset(current_offset, item_count, extra, requested_limit):
         total = None
     if total is not None and total > 0:
         return fallback if fallback is not None and fallback < total else None
-    if item_count < requested_limit:
+    if requested_limit is None or item_count < requested_limit:
         return None
     return fallback
 
@@ -69,6 +77,19 @@ class BoostyApiError(RuntimeError):
         self.payload = payload
 
 
+class BoostyOAuthError(BoostyApiError):
+    pass
+
+
+class BoostyDialogIndex:
+    def __init__(self):
+        self.started_at = time.monotonic()
+        self.ids = {}
+        self.offset = 0
+        self.offsets_seen = {"0"}
+        self.completed_at = None
+
+
 class BoostyApiClient:
     """Small synchronous client for the endpoints present in the reference.
 
@@ -78,7 +99,7 @@ class BoostyApiClient:
     git-ignored state file.
     """
 
-    def __init__(self, config):
+    def __init__(self, config, dialog_index=None):
         self.base_url = str(config.get("BOOSTY_API_BASE_URL") or "").rstrip("/")
         self.blog = str(config.get("BOOSTY_BLOG_NAME") or "")
         self.timeout = float(config.get("BOOSTY_API_TIMEOUT_SECONDS", 30))
@@ -89,9 +110,8 @@ class BoostyApiClient:
         self.user_agent = str(config.get("BOOSTY_API_USER_AGENT", "onyx-forum-boosty/1.0"))
         self.state_path = config.get("BOOSTY_AUTH_STATE_PATH")
         self.session = requests.Session()
-        self._dialog_ids = {}
-        self._dialog_offset = 0
-        self._dialogs_complete = False
+        self.dialog_index = dialog_index if dialog_index is not None else BoostyDialogIndex()
+        self._dialog_pages_read = 0
         self.session.headers.update({
             "Accept": "application/json, text/plain, */*",
             "User-Agent": self.user_agent,
@@ -131,8 +151,11 @@ class BoostyApiClient:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(payload, dict):
                 for key in self.auth:
-                    if payload.get(key) not in (None, ""):
-                        self.auth[key] = payload[key]
+                    first, *rest = key.split("_")
+                    alias = first + "".join(part.title() for part in rest)
+                    value = payload.get(key, payload.get(alias))
+                    if value not in (None, ""):
+                        self.auth[key] = value
         except (OSError, ValueError):
             logger.exception("Failed to load Boosty OAuth state from %s", path)
 
@@ -141,13 +164,17 @@ class BoostyApiClient:
             return
         path = Path(self.state_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(self.auth, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary = None
         try:
-            os.chmod(str(temporary), 0o600)
-        except OSError:
-            pass
-        os.replace(str(temporary), str(path))
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                json.dump(self.auth, handle, ensure_ascii=False, indent=2)
+            os.replace(str(temporary), str(path))
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
 
     def _headers(self, authenticated):
         if not authenticated or not self.auth["access_token"]:
@@ -164,9 +191,9 @@ class BoostyApiClient:
         except ValueError:
             return {"text": response.text[:2000]}
 
-    def refresh(self):
+    def _exchange_refresh_token(self):
         if not self.auth["refresh_token"]:
-            raise BoostyApiError("Boosty refresh token is not configured")
+            raise BoostyOAuthError("Boosty refresh token is not configured")
         form = {
             "grant_type": "refresh_token",
             "refresh_token": self.auth["refresh_token"],
@@ -174,25 +201,61 @@ class BoostyApiClient:
         for key in ("client_id", "client_secret", "redirect_uri", "scope"):
             if self.auth[key]:
                 form[key] = self.auth[key]
-        response = self.session.post(
-            self.base_url + "/" + self.refresh_path.lstrip("/"),
-            data=form,
-            timeout=self.timeout,
-        )
+        try:
+            response = self.session.post(
+                self.base_url + "/" + self.refresh_path.lstrip("/"),
+                data=form,
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise BoostyOAuthError("Boosty OAuth refresh request failed ({})".format(type(exc).__name__)) from None
         payload = self._payload(response)
-        if response.status_code >= 400 or not payload.get("access_token"):
-            raise BoostyApiError("Boosty OAuth refresh failed", response.status_code, payload)
+        if response.status_code >= 400 or not isinstance(payload, dict) or not payload.get("access_token"):
+            error = payload.get("error") if isinstance(payload, dict) else None
+            description = "Boosty OAuth refresh failed (HTTP {})".format(response.status_code)
+            if error in ("invalid_grant", "invalid_client", "invalid_scope", "unauthorized_client"):
+                description += ": " + error
+            raise BoostyOAuthError(description, response.status_code)
         self.auth["access_token"] = str(payload["access_token"])
         self.auth["refresh_token"] = str(payload.get("refresh_token") or self.auth["refresh_token"])
         self.auth["token_type"] = str(payload.get("token_type") or payload.get("tokenType") or "Bearer")
         expires_in = payload.get("expires_in") or payload.get("expiresIn")
-        if expires_in:
-            self.auth["expires_at"] = int(time.time()) + int(expires_in)
+        self.auth["expires_at"] = int(time.time()) + int(expires_in) if expires_in else 0
         self._save_auth_state()
 
-    def request(self, method, path, authenticated=True, retry_401=True, **kwargs):
-        if authenticated and self.auth["expires_at"] and int(time.time()) + 30 >= int(self.auth["expires_at"]):
+    def _token_expires_soon(self):
+        expires_at = int(self.auth["expires_at"] or 0)
+        return expires_at and int(time.time()) + 30 >= expires_at
+
+    def refresh(self):
+        with _oauth_lock:
+            if not self.state_path:
+                self._exchange_refresh_token()
+                return
+            # Serialize refreshes between the scheduler and web requests. Boosty
+            # can rotate the refresh token, so reload it after acquiring the lock.
+            path = Path(self.state_path)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.with_suffix(path.suffix + ".lock").open("a") as lock:
+                    if fcntl is not None:
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                    previous = self.auth["access_token"], self.auth["refresh_token"]
+                    self._load_auth_state()
+                    current = self.auth["access_token"], self.auth["refresh_token"]
+                    if current != previous and self.auth["access_token"] and not self._token_expires_soon():
+                        return
+                    self._exchange_refresh_token()
+            except OSError as exc:
+                raise BoostyOAuthError("Could not update Boosty OAuth state at {} ({})".format(path, type(exc).__name__)) from None
+
+    def ensure_authenticated(self):
+        if not self.auth["access_token"] or (self.auth["refresh_token"] and self._token_expires_soon()):
             self.refresh()
+
+    def request(self, method, path, authenticated=True, retry_401=True, **kwargs):
+        if authenticated and retry_401:
+            self.ensure_authenticated()
 
         last_error = None
         for attempt in range(self.retries + 1):
@@ -211,9 +274,11 @@ class BoostyApiClient:
                 time.sleep(min(self.backoff * (2 ** attempt), self.max_backoff))
                 continue
 
-            if response.status_code == 401 and authenticated and retry_401 and self.auth["refresh_token"]:
-                self.refresh()
-                return self.request(method, path, authenticated=authenticated, retry_401=False, **kwargs)
+            if response.status_code == 401 and authenticated:
+                if retry_401 and self.auth["refresh_token"]:
+                    self.refresh()
+                    return self.request(method, path, authenticated=authenticated, retry_401=False, **kwargs)
+                raise BoostyOAuthError("Boosty rejected the OAuth access token (HTTP 401)", 401)
 
             if response.status_code == 429 or response.status_code >= 500:
                 if attempt < self.retries:
@@ -269,30 +334,26 @@ class BoostyApiClient:
 
     def find_dialog_id(self, boosty_user_id, max_pages=20):
         user_id = str(boosty_user_id)
-        if user_id in self._dialog_ids:
-            return self._dialog_ids[user_id]
-        if self._dialogs_complete:
-            return None
-        offset = self._dialog_offset
-        for _ in range(max_pages):
+        index = self.dialog_index
+        if user_id in index.ids:
+            return index.ids[user_id]
+        while index.completed_at is None and self._dialog_pages_read < max_pages:
+            offset = index.offset
+            self._dialog_pages_read += 1
             payload = self.request("GET", "/v1/dialog/", params={"offset": offset} if offset else None)
-            for dialog in payload.get("data") or []:
+            dialogs = payload.get("data") or []
+            for dialog in dialogs:
                 chatmate = dialog.get("chatmate") or {}
                 if chatmate.get("id") is not None and dialog.get("id") is not None:
-                    self._dialog_ids[str(chatmate["id"])] = str(dialog["id"])
-            extra = payload.get("extra") or {}
-            if extra.get("isLast") is True:
-                self._dialogs_complete = True
-            next_offset = extra.get("offset")
-            if next_offset in (None, offset, str(offset)):
-                self._dialogs_complete = True
-            if not self._dialogs_complete:
-                offset = next_offset
-                self._dialog_offset = offset
-            if user_id in self._dialog_ids:
-                return self._dialog_ids[user_id]
-            if self._dialogs_complete:
-                break
+                    index.ids[str(chatmate["id"])] = str(dialog["id"])
+            next_offset = next_page_offset(offset, len(dialogs), payload.get("extra"), requested_limit=None)
+            if next_offset is None or str(next_offset) in index.offsets_seen:
+                index.completed_at = time.monotonic()
+            else:
+                index.offsets_seen.add(str(next_offset))
+                index.offset = next_offset
+            if user_id in index.ids:
+                return index.ids[user_id]
         return None
 
     def send_dialog_message(self, dialog_id, message):
@@ -304,8 +365,22 @@ class BoostyApiClient:
             },
             {"type": "text", "content": "", "modificator": "BLOCK_END"},
         ], ensure_ascii=False)
-        return self.request(
-            "POST",
-            "/v1/dialog/{}/message".format(dialog_id),
-            data={"data": editor_payload, "teaser_data": "[]"},
-        )
+        try:
+            return self.request(
+                "POST",
+                "/v1/dialog/{}/message".format(dialog_id),
+                data={"data": editor_payload, "teaser_data": "[]"},
+            )
+        except BoostyApiError as exc:
+            if isinstance(exc, BoostyOAuthError) or exc.status_code != 403:
+                raise
+            try:
+                dialog = self.request("GET", "/v1/dialog/{}".format(dialog_id))
+            except BoostyOAuthError:
+                raise
+            except BoostyApiError:
+                dialog = {}
+            relation = (dialog.get("relation") or {}) if isinstance(dialog, dict) else {}
+            if relation.get("canWrite") is False:
+                raise BoostyApiError("{} (relation.canWrite=false)".format(exc), 403) from None
+            raise

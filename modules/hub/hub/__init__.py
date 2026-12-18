@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 import os
 
+import click
 from pluggy import HookimplMarker
 import discord
 import traceback
 
+from flaskbb.extensions import scheduler
 from flaskbb.utils.helpers import render_template
 from flask import current_app, url_for
+from flask.cli import with_appcontext
 
 from flask_login import current_user
 
@@ -42,6 +45,18 @@ def flaskbb_extensions(app):
     app.config.from_pyfile(configs_path + "/boosty.cfg", silent=True)
     app.githubApi = create_github_api()
     commands.register_commands()
+
+
+@hookimpl
+def flaskbb_cli(cli, app):
+    @cli.command("boosty-purge-unsent-link-tokens")
+    @with_appcontext
+    def purge_unsent_link_tokens():
+        """Delete all unused, unsent link tokens while delivery is stopped."""
+        from .features.donations.boosty.service import cleanup_unsent_link_tokens
+
+        deleted = cleanup_unsent_link_tokens(all_unsent=True, max_batches=None)
+        click.echo("Removed {} unused, unsent Boosty link tokens.".format(deleted))
 
 
 @hookimpl
@@ -106,4 +121,5 @@ def flaskbb_tpl_user_nav_loggedin_before():
 def flaskbb_additional_setup(app, pluggy):
     with app.app_context():
         github_hook.register_github_webhooks()
-        register_boosty_jobs(app)
+        if scheduler.app is app:
+            register_boosty_jobs(app)
